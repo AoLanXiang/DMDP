@@ -60,7 +60,7 @@ from minecraft_launcher_lib.natives import get_natives, extract_natives_file
 # ═══════════════════════════════════════════════════════════════
 
 APP_NAME = "DMDP"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.2.0"
 USER_AGENT = f"DMDP/{APP_VERSION}"
 
 SOURCE_BMCLAPI = "bmclapi"
@@ -229,7 +229,7 @@ def http_get(url: str, timeout=(10, 60), retries: int = 2, **kwargs) -> requests
     raise DownloadFailed(f"{url} 请求失败: {last}")
 
 
-def get_json(url: str, timeout=(10, 60), retries: int = 2) -> dict:
+def get_json(url: str, timeout=(6, 20), retries: int = 1) -> dict:
     return http_get(url, timeout=timeout, retries=retries).json()
 
 
@@ -830,12 +830,49 @@ class DownloadManager:
 _manifest_cache: dict = {"source": None, "data": None}
 
 
+# 最近一次「镜像不可用、已自动改用官方源」的提示，供界面显示
+_source_warning = ""
+
+
+def get_source_warning() -> str:
+    return _source_warning
+
+
+def clear_source_warning():
+    global _source_warning
+    _source_warning = ""
+
+
 def get_version_manifest() -> dict:
+    """取版本清单。BMCLAPI 挂掉时自动退回官方源，并把提示记进 _source_warning。
+
+    超时压得很短（连接 6s / 读取 15s），宁可快点报错也不让界面一直转圈。
+    """
+    global _source_warning
     src = _download_source
     if _manifest_cache["source"] == src and _manifest_cache["data"]:
         return _manifest_cache["data"]
+
     url = BMCLAPI_MANIFEST if src == SOURCE_BMCLAPI else MOJANG_MANIFEST
-    data = get_json(url, timeout=(10, 40))
+    try:
+        data = get_json(url, timeout=(6, 15), retries=1)
+    except Exception as e:  # noqa: BLE001
+        if src != SOURCE_BMCLAPI:
+            raise DownloadFailed(
+                f"版本清单获取失败（官方源）：{type(e).__name__}: {e}") from e
+        # 镜像不可用：退回官方源，别让界面一直卡在「加载中」
+        _source_warning = f"BMCLAPI 不可用（{type(e).__name__}），已自动改用官方源"
+        try:
+            data = get_json(MOJANG_MANIFEST, timeout=(8, 20), retries=1)
+        except Exception as e2:  # noqa: BLE001
+            raise DownloadFailed(
+                f"BMCLAPI 与官方源都不可用。\n镜像：{type(e).__name__}: {e}\n"
+                f"官方：{type(e2).__name__}: {e2}") from e2
+        _manifest_cache.update({"source": src, "data": data})
+        return data
+
+    if _source_warning:
+        _source_warning = ""
     _manifest_cache.update({"source": src, "data": data})
     return data
 

@@ -825,6 +825,9 @@ class TitleBar(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(48)
+        # QWidget 子类要显式打开这个属性，否则 setStyleSheet 里的渐变背景不画，
+        # 白底 + 白字 = 标题栏文字和窗口按钮全看不见。
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._dragging = False
         self._drag_pos = None
         self._buttons = []
@@ -1247,9 +1250,11 @@ class GroupBox(QFrame):
         info_layout.setContentsMargins(0, 0, 0, 0)
         info_layout.setSpacing(2)
         t = QLabel(title)
+        t.setWordWrap(True)
         t.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {COLOR_TEXT_PRIMARY};")
         info_layout.addWidget(t)
         d = QLabel(desc)
+        d.setWordWrap(True)
         d.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
         info_layout.addWidget(d)
         row_layout.addWidget(info)
@@ -1899,8 +1904,34 @@ class DownloadPage(QWidget):
         if hasattr(window, "refresh_versions"):
             window.refresh_versions()
 
+    def show_notice(self, text: str):
+        """顶部黄色提示条（镜像退回官方源之类）。"""
+        if not hasattr(self, "notice_bar"):
+            self.notice_bar = QLabel()
+            self.notice_bar.setWordWrap(True)
+            self.notice_bar.setStyleSheet(
+                "background: #FFF4E0; color: #A05A00; border: 1px solid #F0C98A;"
+                "border-radius: 8px; padding: 8px 12px; font-size: 12px;")
+            self.layout().insertWidget(0, self.notice_bar)
+        self.notice_bar.setText(text)
+        self.notice_bar.setVisible(bool(text))
+
+    def show_error(self, text: str):
+        """把「加载中」换成失败提示，别一直转圈。"""
+        labels = self.card_release.findChildren(QLabel)
+        if len(labels) >= 3:
+            labels[1].setText("获取失败")
+            labels[2].setText("点击右上角「刷新版本列表」重试")
+        labels = self.card_snapshot.findChildren(QLabel)
+        if len(labels) >= 3:
+            labels[1].setText("获取失败")
+            labels[2].setText("检查网络 / 下载源")
+        self.show_notice("获取版本列表失败：" + str(text).splitlines()[0][:120])
+
     def show_loading(self):
         """显示加载状态"""
+        if hasattr(self, "notice_bar"):
+            self.notice_bar.setVisible(False)
         labels = self.card_release.findChildren(QLabel)
         if len(labels) >= 3:
             labels[1].setText("加载中...")
@@ -2329,6 +2360,7 @@ class SettingsPage(QWidget):
     def _build_ui(self):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setStyleSheet(f"QScrollArea {{ border: none; background: {COLOR_BG_WHITE}; }}")
 
         container = QWidget()
@@ -2444,6 +2476,7 @@ class SettingsPage(QWidget):
         path_group = GroupBox("游戏目录", "folder")
 
         dir_edit = QLineEdit(self.settings.mc_directory)
+        dir_edit.setMinimumWidth(160)
         dir_edit.setPlaceholderText("留空 = 程序所在目录下的 .minecraft")
         dir_edit.setStyleSheet(self._input_style())
         dir_edit.setFixedWidth(300)
@@ -2721,7 +2754,7 @@ class AboutPage(QWidget):
 
         # Logo
         logo = QLabel()
-        logo.setPixmap(app_icon().pixmap(96, 96))
+        logo.setPixmap(app_icon().pixmap(72, 72))
         logo.setFixedSize(72, 72)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo.setStyleSheet("QLabel { background: transparent; }")
@@ -2792,7 +2825,8 @@ class DMDPWindow(QMainWindow):
             Qt.WindowType.Window
         )
         self.setWindowIcon(app_icon())
-        self.resize(self.settings.window_width, self.settings.window_height)
+        self.setMinimumSize(880, 560)
+        self._apply_initial_geometry()
         self.setStyleSheet(f"DMDPWindow {{ background: {COLOR_BG_WHITE}; }}")
 
         # 下载任务管理
@@ -2929,11 +2963,12 @@ class DMDPWindow(QMainWindow):
 
         content_layout.addWidget(self.stack, 1)
 
-        # 底部状态栏
-        self.status_bar = self._create_status_bar()
-        content_layout.addWidget(self.status_bar)
-
         main_layout.addWidget(content, 1)
+
+        # 底部状态栏（必须放在外层竖排布局里，之前误塞进横排布局，
+        # 结果跑到窗口右侧、还把页面挤窄了）
+        self.status_bar = self._create_status_bar()
+        main_layout.addWidget(self.status_bar)
 
     def _create_status_bar(self) -> QWidget:
         bar = QFrame()
@@ -3003,7 +3038,7 @@ class DMDPWindow(QMainWindow):
         self.title_bar.max_btn.clicked.connect(self._toggle_maximize)
         self.title_bar.close_btn.clicked.connect(self.close)
 
-        self.title_bar.update_btn.clicked.connect(self.check_for_update)
+        self.title_bar.update_btn.clicked.connect(lambda: self.check_for_update(manual=True))
 
         self.download_page.request_download.connect(self._start_download)
         self.queue_page.cancel_requested.connect(self._cancel_download)
@@ -3012,11 +3047,10 @@ class DMDPWindow(QMainWindow):
     def _switch_page(self, idx: int):
         self.stack.setCurrentIndex(idx)
         self.title_bar.set_current(idx)
-        # 更新侧边栏
+        # 更新侧边栏（侧边栏项目依次对应页面 0、0、1、2；关于页不高亮任何项）
+        sidebar_pages = [0, 0, 1, 2]
         for i, item in enumerate(self.sidebar_items):
-            # 根据 idx 映射
-            page_map = {0: 0, 1: 1, 2: 2, 3: 3}
-            item.set_active(page_map.get(idx) == i if i < 2 else idx == (i + 1))
+            item.set_active(i < len(sidebar_pages) and sidebar_pages[i] == idx)
 
     def _toggle_maximize(self):
         """最大化到屏幕可用区域（保留任务栏），不是全屏。"""
@@ -3050,9 +3084,19 @@ class DMDPWindow(QMainWindow):
         self.status_ready.setText("● 就绪")
         count = len(versions)
         self.status_downloaded.setText(f"共 {count} 个版本可用")
+        warn = engine.get_source_warning()
+        if warn:
+            self.status_ready.setText(f"● {warn}")
+            self.download_page.show_notice(warn)
 
     def _on_versions_error(self, error: str):
-        self.status_ready.setText(f"● 获取失败: {error[:30]}")
+        self.status_ready.setText("● 获取版本列表失败")
+        self.download_page.show_error(str(error))
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.warning(
+            self, "获取版本列表失败",
+            f"{error}\n\n可以在「设置 → 下载源」里切换到 Mojang 官方源，"
+            f"或点右上角「刷新版本列表」重试。")
 
     # ─── 下载管理 ───
 
@@ -3247,7 +3291,8 @@ class DMDPWindow(QMainWindow):
 
     # ─── 更新检查 ───
 
-    def check_for_update(self):
+    def check_for_update(self, manual: bool = False):
+        self._manual_update_check = bool(manual)
         self.title_bar.update_btn.setText("检查中…")
         self._update_checker = UpdateChecker(self.settings.update_channel)
         self._update_checker.update_found.connect(self._on_update_found)
@@ -3391,6 +3436,9 @@ class DMDPWindow(QMainWindow):
 
     def _on_no_update(self):
         self.title_bar.update_btn.setText("检查更新")
+        if not getattr(self, "_manual_update_check", False):
+            # 自动检查：静默，不弹窗（之前每次启动都弹，很烦）
+            return
         from PyQt6.QtWidgets import QMessageBox
         QMessageBox.information(
             self, "已是最新版本",
@@ -3399,16 +3447,35 @@ class DMDPWindow(QMainWindow):
 
     def _on_update_error(self, error: str):
         self.title_bar.update_btn.setText("检查更新")
+        if getattr(self, "_manual_update_check", False):
+            from PyQt6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "检查更新失败", str(error))
 
     # ─── 窗口事件 ───
 
+    def _screen_rect(self):
+        screen = self.screen() or QApplication.primaryScreen()
+        return screen.availableGeometry()
+
+    def _apply_initial_geometry(self):
+        """把保存的尺寸夹进当前屏幕可用区域，并保证窗口完整可见。"""
+        avail = self._screen_rect()
+        max_w = max(880, avail.width() - 24)
+        max_h = max(560, avail.height() - 24)
+        w = min(max(880, int(self.settings.window_width or 1100)), max_w)
+        h = min(max(560, int(self.settings.window_height or 700)), max_h)
+        x = avail.x() + max(0, (avail.width() - w) // 2)
+        y = avail.y() + max(0, (avail.height() - h) // 3)
+        self.setGeometry(x, y, w, h)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        self.settings.window_width = self.width()
-        self.settings.window_height = self.height()
-        self.settings.save()
 
     def closeEvent(self, event):
+        if not getattr(self, "_maxed", False):
+            self.settings.window_width = self.width()
+            self.settings.window_height = self.height()
+            self.settings.save()
         # 检查是否有正在进行的下载
         active = [v for v, w in self._workers.items() if w.isRunning()]
         if active:
