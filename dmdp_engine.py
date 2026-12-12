@@ -60,7 +60,7 @@ from minecraft_launcher_lib.natives import get_natives, extract_natives_file
 # ═══════════════════════════════════════════════════════════════
 
 APP_NAME = "DMDP"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 USER_AGENT = f"DMDP/{APP_VERSION}"
 
 SOURCE_BMCLAPI = "bmclapi"
@@ -1679,7 +1679,8 @@ def _sanitize_pack_id(name: str) -> str:
     return pid or "modpack"
 
 
-def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager") -> dict:
+def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
+                   isolated: bool = False) -> dict:
     """安装 Modrinth 整合包：原版 → 加载器 → 整合包文件 → overrides → 版本 json。"""
     data = read_mrpack(path)
     deps = data.get("dependencies") or {}
@@ -1752,6 +1753,19 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager") -> dict:
         "modpack": {"name": pack_name, "versionId": data.get("versionId", "")},
     }
     _dump_json_atomic(os.path.join(vdir, f"{pack_id}.json"), vjson)
+
+    if isolated:
+        # 独立实例目录：写一份元信息，方便以后做实例管理/启动
+        _dump_json_atomic(os.path.join(mc_dir, "instance.json"), {
+            "name": pack_name,
+            "pack_id": pack_id,
+            "mc_version": mc_version,
+            "loader": loader_id,
+            "loader_version": loader_version,
+            "version_id": pack_id,
+            "source": os.path.basename(path),
+            "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
 
     manager._log(f"整合包安装完成：{pack_id}（{len(items)} 个文件，overrides {over} 个）")
     return {

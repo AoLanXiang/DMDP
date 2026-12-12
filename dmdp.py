@@ -422,6 +422,7 @@ class DMDPSettings:
     window_width: int = 1100
     window_height: int = 700
     pcl_download_url: str = ""       # PCL2 下载直链（留空 = 自动查找）
+    isolated_modpacks: bool = True   # 整合包装进独立实例目录
 
     def to_dict(self) -> dict:
         return {
@@ -440,6 +441,7 @@ class DMDPSettings:
             "window_width": self.window_width,
             "window_height": self.window_height,
             "pcl_download_url": self.pcl_download_url,
+            "isolated_modpacks": self.isolated_modpacks,
         }
 
     @classmethod
@@ -597,12 +599,14 @@ class ModpackWorker(QThread):
     error_occurred = pyqtSignal(str, str)
     log_message = pyqtSignal(str)
 
-    def __init__(self, path: str, mc_dir: str, task_key: str, settings, parent=None):
+    def __init__(self, path: str, mc_dir: str, task_key: str, settings,
+                 isolated: bool = False, parent=None):
         super().__init__(parent)
         self.path = path
         self.mc_dir = mc_dir
         self.task_key = task_key
         self.settings = settings
+        self.isolated = isolated
         self._manager = None
 
     def stop(self):
@@ -621,7 +625,8 @@ class ModpackWorker(QThread):
         self._manager = manager
         engine.install_patches(lambda: self._manager)
         try:
-            result = engine.install_mrpack(self.path, self.mc_dir, manager)
+            result = engine.install_mrpack(self.path, self.mc_dir, manager,
+                                           isolated=self.isolated)
             if manager.stop_event.is_set():
                 self.download_finished.emit(self.task_key, False)
             else:
@@ -2697,6 +2702,20 @@ class SettingsPage(QWidget):
             dir_widget
         )
 
+        mp_combo = QComboBox()
+        mp_combo.addItem("独立实例目录（推荐）", True)
+        mp_combo.addItem("装进当前 .minecraft", False)
+        mp_combo.setCurrentIndex(0 if self.settings.isolated_modpacks else 1)
+        mp_combo.setStyleSheet(self._combo_style())
+        mp_combo.currentIndexChanged.connect(
+            lambda: self._update_setting("isolated_modpacks", bool(mp_combo.currentData()))
+        )
+        path_group.add_row(
+            "整合包安装方式",
+            "独立目录：每个整合包装在「DMDP整合包」下的单独文件夹，mods/存档/配置互不干扰",
+            mp_combo
+        )
+
         self.dir_hint = QLabel("")
         self.dir_hint.setWordWrap(True)
         self.dir_hint.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; padding: 8px 0 4px 0;")
@@ -3073,6 +3092,7 @@ class DMDPWindow(QMainWindow):
         # 下载任务管理
         self._workers = {}          # version -> DownloadWorker（当前运行的那个）
         self._pending = deque()     # 等待中的任务
+        self._modpack_dirs = {}     # 整合包任务 → 独立实例目录
         self._active = None         # 正在运行的 worker
         self._active_version = None
         self._progress = {}         # version -> 进度快照
@@ -3434,6 +3454,18 @@ class DMDPWindow(QMainWindow):
         dlg.canceled.connect(worker.stop)
         worker.start()
 
+    def _instance_dir(self, base_dir: str, pack_name: str) -> str:
+        """整合包独立实例目录：<.minecraft 同级>/DMDP整合包/<包名>/"""
+        parent = os.path.dirname(os.path.abspath(base_dir).rstrip("\\/"))
+        root = os.path.join(parent, "DMDP整合包")
+        pack_id = engine._sanitize_pack_id(pack_name)
+        cand = os.path.join(root, pack_id)
+        n = 2
+        while os.path.isdir(cand) and os.listdir(cand):
+            cand = os.path.join(root, f"{pack_id}-{n}")
+            n += 1
+        return cand
+
     def import_modpack(self):
         """选一个 .mrpack，扔进下载队列安装。"""
         path, _ = QFileDialog.getOpenFileName(
@@ -3453,15 +3485,28 @@ class DMDPWindow(QMainWindow):
         if task_key in self._workers or any(t["version"] == task_key for t in self._pending):
             task_key = f"{pack_name} ({len(self._pending) + 2})"
 
-        mc_dir = resolve_mc_directory(self.settings)
-        os.makedirs(mc_dir, exist_ok=True)
+        base_dir = resolve_mc_directory(self.settings)
+        isolated = bool(self.settings.isolated_modpacks)
+        if isolated:
+            pack_dir = self._instance_dir(base_dir, pack_name)
+        else:
+            pack_dir = base_dir
+        try:
+            os.makedirs(pack_dir, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "目录不可用", f"无法创建目录：{pack_dir}\n{e}")
+            return
 
-        subtitle = f"整合包 · MC {mc_version}" if mc_version else "整合包"
+        subtitle = "整合包 · 独立目录" if isolated else "整合包 · 装进当前目录"
+        if mc_version:
+            subtitle += f" · MC {mc_version}"
         self._pending.append({
-            "version": task_key, "mc_dir": mc_dir,
+            "version": task_key, "mc_dir": pack_dir,
             "loader_id": "", "loader_version": "",
             "subtitle": subtitle, "kind": "modpack", "path": path,
+            "isolated": isolated,
         })
+        self._modpack_dirs[task_key] = pack_dir if isolated else ""
         self.queue_page.add_task(task_key, subtitle)
         self.queue_page.update_task(task_key, "queued", 0, 0, 0, "")
         self._switch_page(1)
@@ -3483,7 +3528,8 @@ class DMDPWindow(QMainWindow):
         version = task["version"]
         if task.get("kind") == "modpack":
             worker = ModpackWorker(
-                task["path"], task["mc_dir"], version, self.settings)
+                task["path"], task["mc_dir"], version, self.settings,
+                isolated=bool(task.get("isolated")))
         else:
             worker = DownloadWorker(
                 version, task["mc_dir"], self.settings,
@@ -3570,6 +3616,7 @@ class DMDPWindow(QMainWindow):
         self._update_task_card(version)
 
     def _on_download_finished(self, version: str, success: bool):
+        pack_dir = getattr(self, "_modpack_dirs", {}).pop(version, "") if success else             getattr(self, "_modpack_dirs", {}).pop(version, "")
         if success:
             total_bytes = int(self._progress.get(version, {}).get("total", 0))
             self.queue_page.update_task(version, "completed", total_bytes, total_bytes, 0, "")
@@ -3588,6 +3635,13 @@ class DMDPWindow(QMainWindow):
 
         # 刷新「已下载」标记
         self.refresh_versions()
+
+        if pack_dir:
+            QMessageBox.information(
+                self, "整合包安装完成",
+                f"已装进独立实例目录：\n{pack_dir}\n\n"
+                f"在 PCL 里把游戏目录切到这个文件夹即可启动，"
+                f"各个整合包的 mods / 存档 / 配置互不干扰。")
 
         if self._pending:
             QTimer.singleShot(300, self._start_next)
@@ -3712,36 +3766,51 @@ class DMDPWindow(QMainWindow):
         from PyQt6.QtWidgets import QMessageBox
         if getattr(self, "_progress_dlg", None):
             self._progress_dlg.close()
-        if kind == "zip":
-            self._apply_zip_update(path, self._pending_update[0], QMessageBox)
-            return
+        version = (self._pending_update or ("",))[0] or ""
+        self._apply_update(path, kind, version, QMessageBox)
+
+    def _apply_update(self, payload: str, kind: str, version: str, QMessageBox):
+        """自动更新：写一个替换器 → 启动它 → 自己退出 → 它替换完再把 DMDP 拉起来。
+
+        不再让用户手动覆盖文件。替换器是隐藏窗口的 PowerShell 脚本，
+        等当前进程退出后再动文件，避免"正在使用"的占用问题。
+        """
+        import subprocess
+
         if not getattr(sys, "frozen", False):
-            QMessageBox.information(self, "已下载",
-                                    f"新版本已下载到：\n{path}\n\n（开发模式不执行自动替换）")
+            QMessageBox.information(
+                self, "已下载",
+                f"新版本已下载到：\n{payload}\n\n（开发模式不执行自动替换）")
             return
-        target = os.path.abspath(sys.executable)
-        old = target + ".old"
+
+        prog_dir = os.path.dirname(os.path.abspath(sys.executable))
+        target_exe = os.path.abspath(sys.executable)
         try:
-            if os.path.exists(old):
-                try:
-                    os.remove(old)
-                except OSError:
-                    pass
-            os.rename(target, old)          # Windows 允许重命名正在运行的 exe
-            try:
-                os.replace(path, target)    # 用新文件占位
-            except Exception:
-                os.rename(old, target)      # 失败回滚
-                raise
-        except Exception as e:
+            script = stage_update_script(
+                kind, prog_dir, version, payload,
+                target_exe=target_exe, pid=os.getpid())
+        except Exception as e:  # noqa: BLE001
             QMessageBox.warning(
-                self, "自动替换失败",
-                f"无法替换程序文件：{e}\n\n"
-                f"新版本已下载到：\n{path}\n"
-                f"请退出程序后，用这个文件覆盖当前的 DMDP.exe。")
+                self, "更新包不可用",
+                f"无法准备更新：{e}\n\n请手动下载覆盖。\n文件：{payload}")
             return
-        from PyQt6.QtCore import QProcess
-        QProcess.startDetached(target, [])
+
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-WindowStyle", "Hidden", "-File", script],
+                creationflags=0x00000008 | 0x08000000,   # DETACHED | NO_WINDOW
+                close_fds=True, cwd=prog_dir)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(
+                self, "更新需要手动完成",
+                f"无法启动替换程序：{e}\n\n请手动用这个包覆盖：\n{payload}")
+            return
+
+        QMessageBox.information(
+            self, "即将更新",
+            f"DMDP v{version or '新版本'} 已下载完成。\n\n"
+            f"程序现在会退出，替换完成后再自动启动，不需要你手动动文件。")
         QApplication.quit()
 
     def _apply_zip_update(self, zip_path: str, version: str, QMessageBox):
@@ -3873,75 +3942,138 @@ def selftest() -> int:
 UPDATE_KEEP_NAMES = (".minecraft", "PCL", "settings.json", "logs", "crash-reports")
 
 
-def stage_zip_update(zip_path: str, prog_dir: str, version: str) -> str:
-    """把绿色包解压到 <prog>/.update/new 并生成 apply.cmd，返回脚本路径。
+def _ps_quote(text: str) -> str:
+    return "'" + str(text).replace("'", "''") + "'"
 
-    纯文件操作、不碰 Qt，便于自检。解压后校验：必须有 DMDP.exe、runtime/、app/。
-    替换范围仅限 runtime/、app/、DMDP.exe 与三个说明文件，用户目录一律不动。
+
+def stage_update_script(kind: str, prog_dir: str, version: str, payload: str,
+                        target_exe: str = "", pid: int = 0) -> str:
+    """生成自动替换脚本（PowerShell，隐藏窗口），返回脚本路径。
+
+    流程：等当前 DMDP 进程退出 → 替换 runtime/app/exe（或直接换 exe）
+    → 把 DMDP 重新拉起来 → 删掉自己。用户全程不需要手动动文件。
+
+    kind="zip"：payload 是绿色包，解到 .update/new 后镜像覆盖；
+    kind="exe"：payload 是新的单文件版 exe，直接覆盖目标 exe。
+    只动 runtime/、app/、DMDP.exe 与说明文件，用户目录（.minecraft、设置）一律不碰。
     """
     import shutil
     import zipfile
 
     upd_dir = os.path.join(prog_dir, ".update")
-    new_dir = os.path.join(upd_dir, "new")
-    if os.path.isdir(new_dir):
-        shutil.rmtree(new_dir, ignore_errors=True)
-    os.makedirs(new_dir, exist_ok=True)
+    os.makedirs(upd_dir, exist_ok=True)
+    dst = _ps_quote(prog_dir)
 
-    with zipfile.ZipFile(zip_path) as zf:
-        names = [n for n in zf.namelist() if n and not n.endswith("/")]
-        if not names:
-            raise RuntimeError("压缩包是空的")
-        tops = {n.replace("\\", "/").split("/")[0] for n in names}
-        first = names[0].replace("\\", "/")
-        strip = len(tops) == 1 and "/" in first
-        for n in names:
-            src = n.replace("\\", "/")
-            if src.startswith("../") or src.startswith("/"):
-                raise RuntimeError(f"压缩包里有非法路径：{n}")
-            parts = src.split("/")
-            rel = os.path.join(*parts[1:]) if strip and len(parts) > 1 else src
-            dst = os.path.join(new_dir, rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with zf.open(n) as rf, open(dst, "wb") as wf:
-                shutil.copyfileobj(rf, wf)
+    if kind == "zip":
+        new_dir = os.path.join(upd_dir, "new")
+        if os.path.isdir(new_dir):
+            shutil.rmtree(new_dir, ignore_errors=True)
+        os.makedirs(new_dir, exist_ok=True)
 
-    if not os.path.isfile(os.path.join(new_dir, "DMDP.exe")):
-        raise RuntimeError("解压后找不到 DMDP.exe")
-    for sub in ("runtime", "app"):
-        if not os.path.isdir(os.path.join(new_dir, sub)):
-            raise RuntimeError(f"绿色包不完整（缺 {sub}\\）")
+        with zipfile.ZipFile(payload) as zf:
+            names = [n for n in zf.namelist() if n and not n.endswith("/")]
+            if not names:
+                raise RuntimeError("压缩包是空的")
+            tops = {n.replace("\\", "/").split("/")[0] for n in names}
+            first = names[0].replace("\\", "/")
+            strip = len(tops) == 1 and "/" in first
+            for n in names:
+                src = n.replace("\\", "/")
+                if src.startswith("../") or src.startswith("/"):
+                    raise RuntimeError(f"压缩包里有非法路径：{n}")
+                parts = src.split("/")
+                rel = os.path.join(*parts[1:]) if strip and len(parts) > 1 else src
+                d = os.path.join(new_dir, rel)
+                os.makedirs(os.path.dirname(d), exist_ok=True)
+                with zf.open(n) as rf, open(d, "wb") as wf:
+                    shutil.copyfileobj(rf, wf)
 
-    # 单文件版布局（外层 DMDP.exe + 内层 DMDP\）要同步写 VERSION，
+        if not os.path.isfile(os.path.join(new_dir, "DMDP.exe")):
+            raise RuntimeError("解压后找不到 DMDP.exe")
+        for sub in ("runtime", "app"):
+            if not os.path.isdir(os.path.join(new_dir, sub)):
+                raise RuntimeError(f"绿色包不完整（缺 {sub}\\）")
+
+    # 单文件版布局（外层 DMDP.exe + 内层 DMDP\\）要同步写 VERSION，
     # 否则外层自解压壳会认为版本没变、不去重新解压
-    has_outer = os.path.isfile(os.path.join(os.path.dirname(prog_dir.rstrip("\\")), "DMDP.exe"))
-    ver_line = f'echo {version}>"%DST%\\VERSION"' if has_outer else "rem VERSION 无需更新"
+    has_outer = bool(prog_dir) and os.path.isfile(
+        os.path.join(os.path.dirname(prog_dir.rstrip("\\/")), "DMDP.exe"))
+    exe_path = target_exe or os.path.join(prog_dir, "DMDP.exe")
 
     lines = [
-        "@echo off",
-        "setlocal",
-        "chcp 65001 >nul",
-        'set "SRC=%~dp0new"',
-        f'set "DST={prog_dir}"',
-        ":wait",
-        'tasklist /FI "IMAGENAME eq DMDP.exe" 2>nul | find /I "DMDP.exe" >nul',
-        "if not errorlevel 1 (",
-        "  timeout /t 1 /nobreak >nul",
-        "  goto wait",
-        ")",
-        'if exist "%DST%\\DMDP.exe.old" del /f /q "%DST%\\DMDP.exe.old" >nul 2>nul',
-        'robocopy "%SRC%\\runtime" "%DST%\\runtime" /MIR /NFL /NDL /NJH /NJS /NP >nul',
-        'robocopy "%SRC%\\app" "%DST%\\app" /MIR /NFL /NDL /NJH /NJS /NP >nul',
-        'if exist "%SRC%\\DMDP.exe" copy /Y "%SRC%\\DMDP.exe" "%DST%\\DMDP.exe" >nul',
-        'if exist "%SRC%\\README.md" copy /Y "%SRC%\\README.md" "%DST%\\" >nul',
-        'if exist "%SRC%\\使用说明.txt" copy /Y "%SRC%\\使用说明.txt" "%DST%\\" >nul',
-        ver_line,
-        'start "" "%DST%\\DMDP.exe"',
+        "$ErrorActionPreference = 'SilentlyContinue'",
+        f"$PID_TARGET = {int(pid or 0)}",
+        f"$DST = {dst}",
+        "$DST = [IO.Path]::GetFullPath($DST)",
+        "",
+        "# 1) 等 DMDP 自己退出",
+        "if ($PID_TARGET -gt 0) {",
+        "  try { Wait-Process -Id $PID_TARGET -Timeout 60 } catch {}",
+        "}",
+        "Start-Sleep -Milliseconds 800",
     ]
-    bat_path = os.path.join(upd_dir, "apply.cmd")
-    with open(bat_path, "w", encoding="utf-8", newline="") as f:
+
+    if kind == "zip":
+        lines += [
+            f"$SRC = {_ps_quote(os.path.join(upd_dir, 'new'))}",
+            "",
+            "# 2) 镜像替换：最多重试 2 分钟，避开文件占用",
+            "for ($i = 0; $i -lt 120; $i++) {",
+            "  $ok = $true",
+            "  robocopy (Join-Path $SRC 'runtime') (Join-Path $DST 'runtime') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null",
+            "  if ($LASTEXITCODE -ge 8) { $ok = $false }",
+            "  robocopy (Join-Path $SRC 'app') (Join-Path $DST 'app') /MIR /NFL /NDL /NJH /NJS /NP | Out-Null",
+            "  if ($LASTEXITCODE -ge 8) { $ok = $false }",
+            "  try {",
+            f"    Copy-Item -LiteralPath (Join-Path $SRC 'DMDP.exe') -Destination {_ps_quote(exe_path)} -Force -ErrorAction Stop",
+            "  } catch { $ok = $false }",
+            "  if ($ok) { break }",
+            "  Start-Sleep -Milliseconds 1000",
+            "}",
+            "foreach ($f in @('README.md', '使用说明.txt')) {",
+            "  $p = Join-Path $SRC $f",
+            "  if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $DST $f) -Force }",
+            "}",
+        ]
+        if has_outer:
+            lines += [
+                f"Set-Content -LiteralPath (Join-Path $DST 'VERSION') -Value {_ps_quote(version)} -Encoding ASCII",
+            ]
+        lines += [
+            "Remove-Item -LiteralPath $SRC -Recurse -Force",
+            "",
+            f"# 3) 重新拉起 DMDP",
+            f"Start-Process -FilePath {_ps_quote(exe_path)} -WorkingDirectory $DST",
+            "Start-Sleep -Milliseconds 500",
+            "Remove-Item -LiteralPath $PSCommandPath -Force",
+        ]
+    else:
+        payload_q = _ps_quote(payload)
+        exe_q = _ps_quote(exe_path)
+        lines += [
+            f"$NEW = {payload_q}",
+            "",
+            "# 2) 直接覆盖程序文件（自己退出后文件就不再被占用）",
+            "for ($i = 0; $i -lt 120; $i++) {",
+            "  try {",
+            f"    Copy-Item -LiteralPath $NEW -Destination {exe_q} -Force -ErrorAction Stop",
+            "    break",
+            "  } catch { Start-Sleep -Milliseconds 1000 }",
+            "}",
+            "foreach ($oldf in @(" + exe_q + " + '.old', " + exe_q + " + '.new')) {",
+            "  if (Test-Path -LiteralPath $oldf) { Remove-Item -LiteralPath $oldf -Force }",
+            "}",
+            "",
+            "# 3) 重新拉起 DMDP（单文件版会按 VERSION 的差异自动重新解压）",
+            f"Start-Process -FilePath {exe_q} -WorkingDirectory $DST",
+            "Start-Sleep -Milliseconds 500",
+            "Remove-Item -LiteralPath $PSCommandPath -Force",
+        ]
+
+    script_path = os.path.join(upd_dir, "apply-update.ps1")
+    with open(script_path, "w", encoding="utf-8-sig", newline="") as f:
         f.write("\r\n".join(lines) + "\r\n")
-    return bat_path
+    return script_path
 
 
 def update_selftest(verbose: bool = False) -> int:
@@ -4015,21 +4147,21 @@ def update_selftest(verbose: bool = False) -> int:
         os.makedirs(os.path.join(prog, "app"))
         open(os.path.join(prog, "app", "dmdp.py"), "w").write("# old")
 
-        bat = stage_zip_update(zip_path, prog, "1.2.0")
+        bat = stage_update_script("zip", prog, "1.2.0", zip_path, pid=0)
         new_dir = os.path.join(prog, ".update", "new")
         check("解压后 DMDP.exe 在", os.path.isfile(os.path.join(new_dir, "DMDP.exe")))
         check("顶层目录被剥掉", not os.path.isdir(os.path.join(new_dir, "DMDP-portable")))
         check("runtime 完整", os.path.isdir(os.path.join(new_dir, "runtime")))
         check("app 完整", os.path.isdir(os.path.join(new_dir, "app")))
-        check("apply.cmd 已生成", os.path.isfile(bat))
+        check("替换脚本已生成", os.path.isfile(bat) and bat.endswith(".ps1"))
 
-        bat_text = open(bat, encoding="utf-8", newline="").read()
+        bat_text = open(bat, encoding="utf-8-sig", newline="").read()
         check("脚本用 robocopy 镜像 runtime", "/MIR" in bat_text and "runtime" in bat_text)
-        check("脚本会等待进程退出", "tasklist" in bat_text and "goto wait" in bat_text)
-        check("脚本会重启程序", "start" in bat_text)
+        check("脚本会等进程退出", "Wait-Process" in bat_text)
+        check("脚本会重启程序", "Start-Process" in bat_text)
         check("脚本不碰 .minecraft", ".minecraft" not in bat_text)
-        check("脚本没有整目录删除", "rd /s" not in bat_text.lower())
-        check("绿色版布局不写 VERSION", "rem VERSION" in bat_text)
+        check("脚本不整目录删目标", "-LiteralPath $DST -Recurse" not in bat_text)
+        check("绿色版布局不写 VERSION", "Set-Content" not in bat_text)
         check("CRLF 行尾", "\r\n" in bat_text)
 
         # 5) 单文件版布局：外层 exe + 内层 DMDP\
@@ -4037,9 +4169,18 @@ def update_selftest(verbose: bool = False) -> int:
         inner = os.path.join(outer, "DMDP")
         os.makedirs(inner)
         open(os.path.join(outer, "DMDP.exe"), "wb").write(b"MZouter")
-        bat2 = stage_zip_update(zip_path, inner, "1.2.0")
+        bat2 = stage_update_script("zip", inner, "1.2.0", zip_path, pid=0)
         check("单文件版布局会写 VERSION",
-              "VERSION" in open(bat2, encoding="utf-8", newline="").read())
+              "VERSION" in open(bat2, encoding="utf-8-sig", newline="").read())
+
+        # 单文件版更新：直接换 exe 的脚本也要能生成
+        fake_new_exe = os.path.join(tmp, "DMDP-new.exe")
+        open(fake_new_exe, "wb").write(b"MZnew")
+        exe_script = stage_update_script("exe", prog, "1.2.2", fake_new_exe,
+                                         target_exe=os.path.join(prog, "DMDP.exe"), pid=0)
+        exe_text = open(exe_script, encoding="utf-8-sig", newline="").read()
+        check("exe 更新脚本会覆盖程序文件", "Copy-Item -LiteralPath $NEW" in exe_text)
+        check("exe 更新脚本会重启", "Start-Process" in exe_text)
         shutil.rmtree(os.path.join(inner, ".update"), ignore_errors=True)
 
         # 6) 模拟 robocopy /MIR 的替换结果：只改程序文件，存档保持
