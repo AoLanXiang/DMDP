@@ -421,6 +421,7 @@ class DMDPSettings:
     update_channel: str = "stable"  # stable / beta
     window_width: int = 1100
     window_height: int = 700
+    pcl_download_url: str = ""       # PCL2 下载直链（留空 = 自动查找）
 
     def to_dict(self) -> dict:
         return {
@@ -438,6 +439,7 @@ class DMDPSettings:
             "update_channel": self.update_channel,
             "window_width": self.window_width,
             "window_height": self.window_height,
+            "pcl_download_url": self.pcl_download_url,
         }
 
     @classmethod
@@ -583,6 +585,110 @@ class DownloadWorker(QThread):
                                 int(snap.get("stage_total", 0)))
 
 
+class ModpackWorker(QThread):
+    """后台安装 Modrinth 整合包（.mrpack）"""
+
+    status_changed = pyqtSignal(str)
+    progress_changed = pyqtSignal(int, int)
+    speed_updated = pyqtSignal(float)
+    detail_changed = pyqtSignal(str, int, int)
+    stage_changed = pyqtSignal(str, int, int)
+    download_finished = pyqtSignal(str, bool)
+    error_occurred = pyqtSignal(str, str)
+    log_message = pyqtSignal(str)
+
+    def __init__(self, path: str, mc_dir: str, task_key: str, settings, parent=None):
+        super().__init__(parent)
+        self.path = path
+        self.mc_dir = mc_dir
+        self.task_key = task_key
+        self.settings = settings
+        self._manager = None
+
+    def stop(self):
+        if self._manager is not None:
+            self._manager.cancel()
+
+    def run(self):
+        settings = self.settings
+        engine.set_download_source(settings.download_source)
+        manager = engine.DownloadManager(
+            build_config(settings),
+            on_progress=lambda snap: self._on_progress(snap),
+            on_status=lambda text: self.status_changed.emit(str(text)),
+            on_log=lambda text: self.log_message.emit(str(text)),
+        )
+        self._manager = manager
+        engine.install_patches(lambda: self._manager)
+        try:
+            result = engine.install_mrpack(self.path, self.mc_dir, manager)
+            if manager.stop_event.is_set():
+                self.download_finished.emit(self.task_key, False)
+            else:
+                self.log_message.emit(
+                    f"整合包 {result['name']} 安装完成：版本 {result['pack_id']}，"
+                    f"{result['files']} 个文件，overrides {result['overrides']} 个")
+                self.download_finished.emit(self.task_key, True)
+        except engine.DownloadCancelled:
+            self.download_finished.emit(self.task_key, False)
+        except Exception as e:  # noqa: BLE001
+            self.error_occurred.emit(self.task_key, f"{type(e).__name__}: {e}")
+            self.log_message.emit(traceback.format_exc())
+        finally:
+            manager.close()
+            self._manager = None
+
+    def _on_progress(self, snap: dict):
+        self.progress_changed.emit(int(snap["done"]), int(snap["total"]))
+        self.speed_updated.emit(snap["speed"] / 1048576.0)
+        self.detail_changed.emit(snap["current"], int(snap["files_done"]), int(snap["files_total"]))
+        self.stage_changed.emit(str(snap.get("stage", "")),
+                                int(snap.get("stage_done", 0)),
+                                int(snap.get("stage_total", 0)))
+
+
+class PCLDownloadWorker(QThread):
+    """在 DMDP 内下载 PCL2"""
+
+    status_changed = pyqtSignal(str)
+    progress_changed = pyqtSignal(int, int)
+    finished_ok = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, url: str, dest_dir: str, settings, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.dest_dir = dest_dir
+        self.settings = settings
+        self._manager = None
+
+    def stop(self):
+        if self._manager is not None:
+            self._manager.cancel()
+
+    def run(self):
+        settings = self.settings
+        engine.set_download_source(settings.download_source)
+        manager = engine.DownloadManager(
+            build_config(settings),
+            on_progress=lambda snap: self.progress_changed.emit(
+                int(snap["done"]), int(snap["total"])),
+            on_status=lambda text: self.status_changed.emit(str(text)),
+        )
+        self._manager = manager
+        engine.install_patches(lambda: self._manager)
+        try:
+            path = engine.download_pcl2(self.url, self.dest_dir, manager)
+            self.finished_ok.emit(path)
+        except engine.DownloadCancelled:
+            self.failed.emit("已取消")
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(f"{type(e).__name__}: {e}")
+        finally:
+            manager.close()
+            self._manager = None
+
+
 class LoaderVersionWorker(QThread):
     """查询某个 Minecraft 版本可用的加载器版本（走 BMCLAPI 镜像）"""
     loaded = pyqtSignal(list)
@@ -632,11 +738,12 @@ class UpdateChecker(QThread):
 
     # 仓库路径（GitHub 与 Gitee 同名）：AoLanXiang/DMDP
     REPO = os.environ.get("DMDP_REPO", "AoLanXiang/DMDP")
-    # 先查 GitHub，失败（被墙/超时/仓库还不存在）再退回 Gitee
+    # 先查 Gitee（国内快、不限流），失败再退回 GitHub
     SOURCES = (
+        ("Gitee", "https://gitee.com/api/v5/repos/{repo}/releases/latest", 6),
         ("GitHub", "https://api.github.com/repos/{repo}/releases/latest", 8),
-        ("Gitee", "https://gitee.com/api/v5/repos/{repo}/releases/latest", 15),
     )
+
 
     def __init__(self, channel: str = "stable", parent=None):
         super().__init__(parent)
@@ -656,6 +763,8 @@ class UpdateChecker(QThread):
                 data = r.json()
                 tag = str(data.get("tag_name") or data.get("tag") or "")
                 link = data.get("html_url") or data.get("url") or ""
+                if "/api/v5/" in link:      # Gitee 返回的是接口地址，换成页面地址
+                    link = f"https://gitee.com/{self.REPO}/releases"
                 if not tag:
                     last_err = RuntimeError(f"{name} 没有 tag_name")
                     continue
@@ -1342,6 +1451,27 @@ class SidebarItem(QPushButton):
 #  下载页面
 # ═══════════════════════════════════════════════════════════════
 
+# 已知的愚人节版本 id（发布日期不可靠的几个补上）
+APRIL_FOOLS_IDS = {
+    "15w14a", "1.RV-Pre1", "3D Shareware v1.34", "20w14infinite",
+    "22w13oneblockatatime", "23w13a_or_b", "24w14potato", "25w14craftmine",
+}
+
+
+def _is_april_fools(version: dict) -> bool:
+    """判断是不是愚人节版本：Mojang 清单里它们都是 snapshot。"""
+    vid = str(version.get("id", ""))
+    if vid in APRIL_FOOLS_IDS:
+        return True
+    if "or_" in vid or "oneblockatatime" in vid:
+        return True
+    rt = version.get("releaseTime")
+    try:
+        return rt is not None and rt.month == 4 and rt.day == 1
+    except Exception:
+        return False
+
+
 class DownloadPage(QWidget):
     """版本列表下载页"""
     request_download = pyqtSignal(str, str, str, str)  # version_id, mc_dir, loader_id, loader_version
@@ -1356,25 +1486,38 @@ class DownloadPage(QWidget):
         self._build_ui()
 
     def _build_ui(self):
-        layout = QVBoxLayout(self)
+        # 版本列表可能有几百行，必须放在滚动区里，否则展开后超出窗口的部分
+        # 直接被裁掉、滚也滚不动（1.2.0 之前的「版本列表有问题」就是这个）。
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        outer.addWidget(scroll)
+
+        container = QWidget()
+        container.setObjectName("downloadScrollBody")
+        container.setStyleSheet("QWidget#downloadScrollBody { background: transparent; }")
+        scroll.setWidget(container)
+
+        layout = QVBoxLayout(container)
         layout.setContentsMargins(24, 16, 24, 16)
         layout.setSpacing(16)
 
         # 页面标题
         header = QHBoxLayout()
-        title = QLabel("游戏下载 · 支持 Mod 加载器")
+        header.setSpacing(8)
+        title = QLabel("游戏下载")
         title.setStyleSheet(f"font-size: 20px; font-weight: 600; color: {COLOR_TEXT_PRIMARY};")
         header.addWidget(title)
-        subtitle = QLabel(
-            "原版 / Forge / NeoForge / Fabric / Quilt，可一次装好"
-        )
-        subtitle.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_TERTIARY};")
-        header.addWidget(subtitle)
         header.addStretch()
-        layout.addLayout(header)
 
         # 刷新按钮
-        refresh_btn = QPushButton("⟳ 刷新版本列表")
+        refresh_btn = QPushButton("刷新")
         refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         refresh_btn.setStyleSheet(f"""
             QPushButton {{
@@ -1391,6 +1534,31 @@ class DownloadPage(QWidget):
         """)
         refresh_btn.clicked.connect(self._on_refresh)
         header.addWidget(refresh_btn)
+
+        import_btn = QPushButton("导入整合包")
+        import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        import_btn.setToolTip("支持 Modrinth 整合包（.mrpack）；会自动装好对应的 Minecraft 与加载器")
+        import_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLOR_ORANGE};
+                color: white;
+                border: none;
+                border-radius: 8px;
+                padding: 6px 16px;
+                font-size: 12px;
+            }}
+            QPushButton:hover {{ background: #E67E22; }}
+        """)
+        import_btn.clicked.connect(self._on_import_modpack)
+        header.addWidget(import_btn)
+
+        layout.addLayout(header)
+
+        subtitle = QLabel("原版 / Forge / NeoForge / Fabric / Quilt 可一次装好；"
+                          "也支持导入 Modrinth 整合包（.mrpack）")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_TERTIARY};")
+        layout.addWidget(subtitle)
 
         # 最新版本卡片
         cards_layout = QHBoxLayout()
@@ -1570,7 +1738,7 @@ class DownloadPage(QWidget):
         g_layout.setContentsMargins(0, 0, 0, 0)
         g_layout.setSpacing(0)
 
-        header = QPushButton(f"  {name}  (0)")
+        header = QPushButton(f"▸  {name}  (0)")
         header.setCursor(Qt.CursorShape.PointingHandCursor)
         header.setFixedHeight(44)
         header.setStyleSheet(f"""
@@ -1593,8 +1761,11 @@ class DownloadPage(QWidget):
         self._group_headers = getattr(self, "_group_headers", {})
         self._group_contents = getattr(self, "_group_contents", {})
 
+        self._group_open = getattr(self, "_group_open", {})
+        self._group_open[vtype] = (vtype == "release")
+
         content = QWidget()
-        content.setVisible(False)
+        content.setVisible(self._group_open[vtype])
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
@@ -1609,9 +1780,12 @@ class DownloadPage(QWidget):
                 else header.text()
             )
 
-        # 更简洁的切换
         def toggle_simple():
-            content.setVisible(not content.isVisible())
+            self._group_open[vtype] = not self._group_open[vtype]
+            content.setVisible(self._group_open[vtype])
+            arrow = "▾" if self._group_open[vtype] else "▸"
+            text = header.text()
+            header.setText(arrow + text[1:] if text[:1] in "▸▾" else f"{arrow}  {text}")
 
         header.clicked.connect(toggle_simple)
         g_layout.addWidget(header)
@@ -1636,14 +1810,16 @@ class DownloadPage(QWidget):
                 categorized["release"].append(v)
                 if latest_release is None or v["releaseTime"] > latest_release["releaseTime"]:
                     latest_release = v
+            elif vtype == "snapshot" and _is_april_fools(v):
+                # Mojang 清单里没有 april 类型，愚人节版都是 snapshot，
+                # 按「4 月 1 日发布 / 已知特殊 id」来分。
+                categorized["april"].append(v)
             elif vtype == "snapshot":
                 categorized["snapshot"].append(v)
                 if latest_snapshot is None or v["releaseTime"] > latest_snapshot["releaseTime"]:
                     latest_snapshot = v
             elif vtype in ("old_beta", "old_alpha"):
                 categorized["old"].append(v)
-            elif vtype == "april":
-                categorized["april"].append(v)
 
         # 更新卡片
         if latest_release:
@@ -1694,7 +1870,9 @@ class DownloadPage(QWidget):
             group_widget = content.parent()
             header = group_widget.findChild(QPushButton)
             if header:
-                header.setText(f"  {type_names.get(vtype, vtype)}  ({len(vlist)})")
+                opened = getattr(self, "_group_open", {}).get(vtype, False)
+                arrow = "▾" if opened else "▸"
+                header.setText(f"{arrow}  {type_names.get(vtype, vtype)}  ({len(vlist)})")
 
     def _create_version_row(self, version: dict) -> QFrame:
         """创建版本行"""
@@ -1896,6 +2074,11 @@ class DownloadPage(QWidget):
                 loader_ver,
             )
             self._hide_detail()
+
+    def _on_import_modpack(self):
+        window = self.window()
+        if hasattr(window, "import_modpack"):
+            window.import_modpack()
 
     def _on_refresh(self):
         """刷新版本列表"""
@@ -2130,9 +2313,12 @@ class DownloadTaskCard(QFrame):
         info = QWidget()
         info_layout = QVBoxLayout(info)
         info_layout.setSpacing(2)
-        name = QLabel(f"Minecraft {self._version}")
-        if self._subtitle:
+        if self._subtitle.startswith("整合包"):
+            name = QLabel(f"{self._version} · {self._subtitle}")
+        elif self._subtitle:
             name = QLabel(f"Minecraft {self._version} · {self._subtitle}")
+        else:
+            name = QLabel(f"Minecraft {self._version}")
         name.setStyleSheet("font-size: 14px; font-weight: 600;")
         info_layout.addWidget(name)
         self.date_label = QLabel("正在下载...")
@@ -2518,6 +2704,56 @@ class SettingsPage(QWidget):
         self._refresh_dir_hint()
         container_layout.addWidget(path_group)
 
+        # ── PCL2 ──
+        pcl_group = GroupBox("PCL2", "download")
+        pcl_btn = QPushButton("下载 PCL2")
+        pcl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pcl_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {COLOR_BLUE};
+                color: white;
+                border: none;
+                border-radius: 8px;
+                padding: 6px 16px;
+                font-size: 12px;
+            }}
+            QPushButton:hover {{ background: {COLOR_BLUE_DARK}; }}
+        """)
+        pcl_btn.clicked.connect(lambda: self._download_pcl())
+        pcl_group.add_row(
+            "获取 PCL2 主程序",
+            "存到 .minecraft 同目录（与 PCL 的默认布局一致）。"
+            "PCL2 官方 Release 已不再挂 exe，找不到直链时可以手动填直链或打开发布页。",
+            pcl_btn
+        )
+
+        pcl_url_edit = QLineEdit(self.settings.pcl_download_url)
+        pcl_url_edit.setPlaceholderText("自定义直链（留空 = 自动查找；可粘镜像/网盘直链）")
+        pcl_url_edit.setStyleSheet(self._input_style())
+        pcl_url_edit.setMinimumWidth(220)
+        pcl_url_edit.setMaximumWidth(340)
+        self.pcl_url_edit = pcl_url_edit
+        pcl_url_edit.editingFinished.connect(
+            lambda: self._update_setting("pcl_download_url", pcl_url_edit.text().strip())
+        )
+        pcl_dl_btn = QPushButton("用此直链下载")
+        pcl_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pcl_dl_btn.setStyleSheet(self._btn_secondary_style())
+        pcl_dl_btn.clicked.connect(
+            lambda: self._download_pcl(pcl_url_edit.text().strip()))
+        pcl_url_row = QWidget()
+        pcl_url_layout = QHBoxLayout(pcl_url_row)
+        pcl_url_layout.setContentsMargins(0, 0, 0, 0)
+        pcl_url_layout.setSpacing(8)
+        pcl_url_layout.addWidget(pcl_url_edit)
+        pcl_url_layout.addWidget(pcl_dl_btn)
+        pcl_group.add_row(
+            "下载直链",
+            "自动查找失败时，把 PCL2 的下载直链粘进来，DMDP 直接下到这里",
+            pcl_url_row
+        )
+        container_layout.addWidget(pcl_group)
+
         # ── Java ──
         java_group = GroupBox("Java（安装 Mod 加载器时需要）", "java")
 
@@ -2674,6 +2910,11 @@ class SettingsPage(QWidget):
         if key in ("mc_directory", "java_path"):
             self._refresh_dir_hint()
         self.settings_changed.emit()
+
+    def _download_pcl(self, url: str = ""):
+        window = self.window()
+        if hasattr(window, "download_pcl"):
+            window.download_pcl(url)
 
     def _refresh_dir_hint(self):
         if not hasattr(self, "dir_hint"):
@@ -3128,6 +3369,105 @@ class DMDPWindow(QMainWindow):
         if self._active is None:
             self._start_next()
 
+    def download_pcl(self, url: str = ""):
+        """在 DMDP 内下载 PCL2，保存到 .minecraft 同目录。"""
+        mc_dir = resolve_mc_directory(self.settings)
+        dest_dir = (os.path.dirname(mc_dir.rstrip("\\/"))
+                    if os.path.basename(mc_dir.rstrip("\\/")).lower() == ".minecraft"
+                    else mc_dir)
+
+        info = None
+        if not url:
+            try:
+                info = engine.find_pcl2_download()
+            except Exception as e:  # noqa: BLE001
+                box = QMessageBox(self)
+                box.setWindowTitle("没找到 PCL2 直链")
+                box.setIcon(QMessageBox.Icon.Information)
+                box.setText("官方 Release 里没有 PCL2 的 exe 附件")
+                box.setInformativeText(
+                    f"{e}\n\nPCL2 现在通过爱发电 / 网盘分发，GitHub 只发源码。\n"
+                    f"你可以在「设置 → PCL2 → 下载直链」里粘一个直链再点下载。")
+                open_btn = box.addButton("打开 PCL2 发布页", QMessageBox.ButtonRole.ActionRole)
+                box.addButton("知道了", QMessageBox.ButtonRole.RejectRole)
+                box.exec()
+                if box.clickedButton() is open_btn:
+                    from PyQt6.QtGui import QDesktopServices
+                    from PyQt6.QtCore import QUrl
+                    QDesktopServices.openUrl(QUrl(engine.PCL2_HOME))
+                return
+            url = info["url"]
+
+        from PyQt6.QtWidgets import QProgressDialog
+        dlg = QProgressDialog("正在下载 PCL2…", "取消", 0, 100, self)
+        dlg.setWindowTitle("下载 PCL2")
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.show()
+
+        worker = PCLDownloadWorker(url, dest_dir, self.settings)
+        self._pcl_worker = worker
+
+        def on_progress(got, total):
+            if total > 0:
+                dlg.setMaximum(100)
+                dlg.setValue(int(got * 100 / total))
+                dlg.setLabelText(f"正在下载 PCL2… {got/1048576:.1f} / {total/1048576:.1f} MB")
+            else:
+                dlg.setLabelText(f"正在下载 PCL2… {got/1048576:.1f} MB")
+
+        def on_done(path):
+            dlg.close()
+            QMessageBox.information(
+                self, "PCL2 已下载",
+                f"已保存到：\n{path}\n\n"
+                f"DMDP 默认会把 .minecraft 放在同目录，和 PCL2 的布局一致。")
+
+        def on_fail(msg):
+            dlg.close()
+            QMessageBox.warning(self, "下载 PCL2 失败", f"{msg}\n\n可以手动去发布页下载。")
+
+        worker.progress_changed.connect(on_progress)
+        worker.status_changed.connect(dlg.setLabelText)
+        worker.finished_ok.connect(on_done)
+        worker.failed.connect(on_fail)
+        dlg.canceled.connect(worker.stop)
+        worker.start()
+
+    def import_modpack(self):
+        """选一个 .mrpack，扔进下载队列安装。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 Modrinth 整合包", "",
+            "Modrinth 整合包 (*.mrpack);;所有文件 (*.*)")
+        if not path:
+            return
+        try:
+            index = engine.read_mrpack(path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "不是有效的整合包", f"{e}")
+            return
+
+        pack_name = str(index.get("name") or os.path.splitext(os.path.basename(path))[0])
+        mc_version = (index.get("dependencies") or {}).get("minecraft") or ""
+        task_key = pack_name
+        if task_key in self._workers or any(t["version"] == task_key for t in self._pending):
+            task_key = f"{pack_name} ({len(self._pending) + 2})"
+
+        mc_dir = resolve_mc_directory(self.settings)
+        os.makedirs(mc_dir, exist_ok=True)
+
+        subtitle = f"整合包 · MC {mc_version}" if mc_version else "整合包"
+        self._pending.append({
+            "version": task_key, "mc_dir": mc_dir,
+            "loader_id": "", "loader_version": "",
+            "subtitle": subtitle, "kind": "modpack", "path": path,
+        })
+        self.queue_page.add_task(task_key, subtitle)
+        self.queue_page.update_task(task_key, "queued", 0, 0, 0, "")
+        self._switch_page(1)
+        if self._active is None:
+            self._start_next()
+
     MAX_CONCURRENT_TASKS = 2
 
     def _start_next(self):
@@ -3141,10 +3481,14 @@ class DMDPWindow(QMainWindow):
             return
         task = self._pending.popleft()
         version = task["version"]
-        worker = DownloadWorker(
-            version, task["mc_dir"], self.settings,
-            task["loader_id"], task["loader_version"],
-        )
+        if task.get("kind") == "modpack":
+            worker = ModpackWorker(
+                task["path"], task["mc_dir"], version, self.settings)
+        else:
+            worker = DownloadWorker(
+                version, task["mc_dir"], self.settings,
+                task["loader_id"], task["loader_version"],
+            )
         worker.status_changed.connect(
             lambda text, v=version: self._on_download_status(v, text)
         )
@@ -3306,7 +3650,7 @@ class DMDPWindow(QMainWindow):
         from PyQt6.QtWidgets import QMessageBox
 
         if not page:
-            page = f"https://github.com/{UpdateChecker.REPO}/releases"
+            page = f"https://gitee.com/{UpdateChecker.REPO}/releases"
         box = QMessageBox(self)
         box.setWindowTitle("发现新版本")
         box.setIcon(QMessageBox.Icon.Information)

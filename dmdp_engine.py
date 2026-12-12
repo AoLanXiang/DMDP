@@ -60,7 +60,7 @@ from minecraft_launcher_lib.natives import get_natives, extract_natives_file
 # ═══════════════════════════════════════════════════════════════
 
 APP_NAME = "DMDP"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 USER_AGENT = f"DMDP/{APP_VERSION}"
 
 SOURCE_BMCLAPI = "bmclapi"
@@ -1296,10 +1296,99 @@ def loader_supports(loader_id: str, mc_version: str) -> bool:
         return True  # 查询失败时不武断阻止，让安装阶段报真实错误
 
 
+def _loader_profile_json(loader_id: str, mc_version: str, loader_version: str) -> dict:
+    """取 Fabric/Quilt 的 profile JSON（不需要 Java、不需要安装器 jar）。"""
+    base = BMCLAPI_BASE if _download_source == SOURCE_BMCLAPI else ""
+    if loader_id == "fabric":
+        candidates = []
+        if base:
+            candidates.append(f"{base}/fabric-meta/v2/versions/loader/"
+                              f"{mc_version}/{loader_version}/profile/json")
+        candidates.append(f"https://meta.fabricmc.net/v2/versions/loader/"
+                          f"{mc_version}/{loader_version}/profile/json")
+    elif loader_id == "quilt":
+        candidates = [f"https://meta.quiltmc.org/v3/versions/loader/"
+                      f"{mc_version}/{loader_version}/profile/json"]
+    else:
+        raise ValueError(loader_id)
+
+    last = None
+    for url in candidates:
+        try:
+            data = get_json(url, timeout=(8, 25), retries=1)
+            if data.get("libraries"):
+                return data
+            last = RuntimeError("profile 里没有 libraries")
+        except Exception as e:  # noqa: BLE001
+            last = e
+    raise LoaderError(f"获取 {loader_id} profile 失败：{last}")
+
+
+def _install_fabric_like(loader_id: str, mc_version: str, mc_dir: str,
+                         loader_version: str, manager: DownloadManager) -> str:
+    """Fabric / Quilt 纯元数据安装：拉 profile → 写版本 json → 并发下库。
+
+    不再调用 fabric-installer.jar，所以不需要 Java，也不会卡在
+    maven.fabricmc.net 直连上（库文件全部走 BMCLAPI 镜像改写）。
+    """
+    name = LOADER_NAMES.get(loader_id, loader_id)
+    if not loader_version:
+        versions = list_loader_versions(loader_id, mc_version)
+        if not versions:
+            raise LoaderError(f"{name} 没有支持 Minecraft {mc_version} 的版本")
+        loader_version = versions[0]
+
+    manager._status(f"获取 {name} {loader_version} 信息")
+    data = _loader_profile_json(loader_id, mc_version, loader_version)
+
+    vid = str(data.get("id") or f"{loader_id}-loader-{loader_version}-{mc_version}")
+    data["id"] = vid
+    if not data.get("inheritsFrom"):
+        data["inheritsFrom"] = mc_version
+
+    # 原版版本 json 得先存在，否则 PCL 打开这个版本会缺父级
+    ensure_version_json(mc_version, mc_dir, manager)
+    vdir = os.path.join(mc_dir, "versions", vid)
+    os.makedirs(vdir, exist_ok=True)
+    _dump_json_atomic(os.path.join(vdir, f"{vid}.json"), data)
+
+    items: list = []
+    natives: list = []
+    for lib in data.get("libraries") or []:
+        li, nt = _library_items(lib, vid, mc_dir)
+        items.extend(li)
+        natives.extend(nt)
+
+    manager.begin_stage(f"下载 {name} 库文件", len(items))
+    manager._status(f"下载 {name} 库文件（{len(items)} 个）")
+    manager.download_all(items)
+
+    for jar, dest, rules in natives:
+        if os.path.isfile(jar):
+            try:
+                extract_natives_file(jar, dest, rules)
+            except Exception as e:  # noqa: BLE001
+                manager._log(f"natives 解压失败 {os.path.basename(jar)}: {e}")
+
+    _clean_loader_leftovers(loader_id, mc_dir, vid, manager)
+    manager._log(f"{name} {loader_version} 已安装为版本 {vid}")
+    return vid
+
+
 def install_mod_loader(loader_id: str, mc_version: str, mc_dir: str,
                        loader_version: str, manager: DownloadManager,
                        version_json: dict) -> str:
-    """调用 minecraft-launcher-lib 的 mod_loader 安装加载器（带镜像 + Java 定位）。"""
+    """安装 Mod 加载器。Fabric/Quilt 走纯元数据，Forge/NeoForge 走 Java 安装器。"""
+    if loader_id in ("fabric", "quilt"):
+        try:
+            manager.begin_stage(f"安装 {LOADER_NAMES.get(loader_id, loader_id)}")
+            return _install_fabric_like(loader_id, mc_version, mc_dir,
+                                        loader_version, manager)
+        except DownloadCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            manager._log(f"纯元数据安装失败（{type(e).__name__}: {e}），回退 Java 安装器")
+
     java = find_java(version_json, mc_dir, manager.config, manager)
     if not java:
         raise LoaderError(
@@ -1364,15 +1453,71 @@ def _clean_loader_leftovers(loader_id: str, mc_dir: str, installed_id: str,
                 manager._log(f"清理 versions/{name} 失败: {e}")
 
 
+def _fabric_api_from_maven(mc_version: str, mc_dir: str, manager: DownloadManager) -> bool:
+    """从 fabric maven 取与游戏版本匹配的 Fabric API 并下载（走 BMCLAPI 镜像）。"""
+    rel = "net/fabricmc/fabric-api/fabric-api/maven-metadata.xml"
+    meta_urls = []
+    if _download_source == SOURCE_BMCLAPI:
+        meta_urls.append(f"{BMCLAPI_BASE}/maven/{rel}")
+    meta_urls.append(f"https://maven.fabricmc.net/{rel}")
+    text = ""
+    for u in meta_urls:
+        try:
+            text = http_get(u, timeout=(8, 25), retries=1).text
+            if "<version>" in text:
+                break
+        except Exception:  # noqa: BLE001
+            continue
+    versions = [v for v in re.findall(r"<version>([^<]+)</version>", text)
+                if v.endswith(f"+{mc_version}")]
+    if not versions:
+        return False
+    versions.sort(key=lambda v: [int(x) for x in re.findall(r"\d+", v.split("+")[0])],
+                  reverse=True)
+    ver = versions[0]
+    rel = f"net/fabricmc/fabric-api/fabric-api/{ver}/fabric-api-{ver}.jar"
+    jar_urls = []
+    if _download_source == SOURCE_BMCLAPI:
+        jar_urls.append(f"{BMCLAPI_BASE}/maven/{rel}")
+    jar_urls.append(f"https://maven.fabricmc.net/{rel}")
+    mods_dir = os.path.join(mc_dir, "mods")
+    os.makedirs(mods_dir, exist_ok=True)
+    dest = os.path.join(mods_dir, f"fabric-api-{ver}.jar")
+    last = None
+    for u in jar_urls:
+        try:
+            manager.fetch(FileItem(url=u, path=dest, kind="mod"), overwrite=True)
+            last = None
+            break
+        except Exception as e:  # noqa: BLE001
+            last = e
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+    if last is not None:
+        raise last
+    manager._log(f"已安装 Fabric API {ver}")
+    return True
+
+
 def install_fabric_api(mc_version: str, mc_dir: str, manager: DownloadManager) -> bool:
-    """给 Fabric 版本装 Fabric API（mods/fabric-api-*.jar），失败不致命。"""
+    """给 Fabric 版本装 Fabric API（mods/fabric-api-*.jar），失败不致命。
+
+    先走 fabric maven（快、可镜像），不行再退回 Modrinth。
+    """
+    try:
+        if _fabric_api_from_maven(mc_version, mc_dir, manager):
+            return True
+    except Exception as e:  # noqa: BLE001
+        manager._log(f"maven 取 Fabric API 失败（{e}），改用 Modrinth")
     try:
         api = "https://api.modrinth.com/v2/project/fabric-api/version"
         params = {
             "game_versions": json.dumps([mc_version]),
             "loaders": json.dumps(["fabric"]),
         }
-        r = manager._session().get(api, params=params, timeout=15)
+        r = manager._session().get(api, params=params, timeout=20)
         if r.status_code != 200:
             return False
         data = r.json()
@@ -1393,6 +1538,232 @@ def install_fabric_api(mc_version: str, mc_dir: str, manager: DownloadManager) -
         if manager:
             manager._log(f"Fabric API 安装跳过: {e}")
         return False
+
+
+# ═══════════════════════════════════════════════════════════════
+#  PCL2 下载
+# ═══════════════════════════════════════════════════════════════
+
+# PCL2 官方仓库（早期 Hex-Dragon/PCL2，现迁移到 Meloong-Git/PCL）。
+PCL2_REPOS = ("Meloong-Git/PCL", "Hex-Dragon/PCL2")
+PCL2_EXE_NAME = "Plain Craft Launcher 2.exe"
+PCL2_HOME = "https://github.com/Meloong-Git/PCL/releases"
+
+
+def _pcl2_latest_tag(repo: str) -> str:
+    """从 /releases/latest 的跳转地址里取 tag，避开 GitHub API 限流。"""
+    r = http_get(f"https://github.com/{repo}/releases/latest",
+                 timeout=(8, 20), retries=1, allow_redirects=True)
+    m = re.search(r"/releases/tag/([^/?#]+)", r.url or "")
+    return m.group(1) if m else ""
+
+
+def find_pcl2_download() -> dict:
+    """找 PCL2 的可下载文件。
+
+    返回 {"url", "name", "size", "tag", "repo"}，找不到抛 LoaderError。
+    注意：PCL2 官方 GitHub Release 通常只挂源码包，真正的 exe 走爱发电/网盘，
+    所以这里先找 exe 资源，没有就把官方发布页交给界面去打开。
+    """
+    last = None
+    for repo in PCL2_REPOS:
+        try:
+            tag = _pcl2_latest_tag(repo)
+            if not tag:
+                last = RuntimeError("没有取到 tag")
+                continue
+            html = http_get(f"https://github.com/{repo}/releases/expanded_assets/{tag}",
+                            timeout=(8, 25), retries=1).text
+            links = re.findall(r'href="(/[^"]*/releases/download/[^"]+)"', html)
+            best = None
+            for href in links:
+                fname = href.rsplit("/", 1)[-1]
+                low = fname.lower()
+                if not low.endswith(".exe"):
+                    continue
+                score = 0 if fname == PCL2_EXE_NAME else 1
+                if best is None or score < best[0]:
+                    best = (score, href, fname)
+            if best:
+                return {
+                    "url": "https://github.com" + best[1],
+                    "name": best[2],
+                    "size": 0,
+                    "tag": tag,
+                    "repo": repo,
+                }
+            last = LoaderError(f"{repo} 的 Release 里没有 exe 附件（只发了源码）")
+        except Exception as e:  # noqa: BLE001
+            last = e
+    raise LoaderError(f"没有找到 PCL2 的下载直链：{last}\n"
+                      f"可以点「打开 PCL2 发布页」手动下载。")
+
+
+def download_pcl2(url: str, dest_dir: str, manager: "DownloadManager",
+                  filename: str = "") -> str:
+    """把 PCL2 下载到 dest_dir（默认存成 Plain Craft Launcher 2.exe）。"""
+    os.makedirs(dest_dir, exist_ok=True)
+    name = filename or PCL2_EXE_NAME
+    dest = os.path.join(dest_dir, name)
+    manager.begin_stage("下载 PCL2", 1)
+    manager._status("下载 PCL2")
+    item = FileItem(url=url, path=dest, kind="app", label=name)
+    manager.download_all([item], overwrite=True)
+    if not os.path.isfile(dest) or os.path.getsize(dest) < 100 * 1024:
+        raise LoaderError("下载回来的文件不像 PCL2 主程序（太小），请手动下载。")
+    manager._log(f"PCL2 已保存到 {dest}")
+    return dest
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Modrinth 整合包（.mrpack）
+# ═══════════════════════════════════════════════════════════════
+
+# mrpack 的 dependencies 键 → 本项目的加载器 id
+MRPACK_LOADERS = {
+    "fabric-loader": "fabric",
+    "quilt-loader": "quilt",
+    "forge": "forge",
+    "neoforge": "neoforge",
+}
+
+
+def read_mrpack(path: str) -> dict:
+    """读 .mrpack（本质是 zip）里的 modrinth.index.json。"""
+    import zipfile
+    with zipfile.ZipFile(path) as zf:
+        names = set(zf.namelist())
+        if "modrinth.index.json" not in names:
+            raise LoaderError("这不是有效的 Modrinth 整合包（缺少 modrinth.index.json）")
+        return json.loads(zf.read("modrinth.index.json").decode("utf-8"))
+
+
+def _safe_join(root: str, rel: str) -> str:
+    """把整合包里的相对路径拼到 root 下，顺便挡掉 ../ 越界。"""
+    rel = rel.replace("\\", "/").lstrip("/")
+    parts = [p for p in rel.split("/") if p not in ("", ".", "..")]
+    return os.path.join(root, *parts)
+
+
+def _extract_mrpack_overrides(path: str, mc_dir: str,
+                             manager: "DownloadManager") -> int:
+    """解出 overrides/ 与 client-overrides/（后者优先，覆盖前者）。"""
+    import zipfile
+    count = 0
+    with zipfile.ZipFile(path) as zf:
+        entries = [n for n in zf.namelist()
+                   if n.startswith(("overrides/", "client-overrides/")) and not n.endswith("/")]
+        manager.begin_stage("解压整合包 overrides", len(entries))
+        total = len(entries)
+        for i, name in enumerate(entries, 1):
+            prefix = "client-overrides/" if name.startswith("client-overrides/") else "overrides/"
+            rel = name[len(prefix):]
+            if not rel:
+                continue
+            dest = _safe_join(mc_dir, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            try:
+                with zf.open(name) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                count += 1
+            except Exception as e:  # noqa: BLE001
+                manager._log(f"overrides 解压失败 {rel}: {e}")
+            if i % 50 == 0 or i == total:
+                manager._status(f"解压 overrides {i}/{total}")
+    return count
+
+
+def _sanitize_pack_id(name: str) -> str:
+    pid = re.sub(r"[^0-9A-Za-z._\-\u4e00-\u9fff]+", "-", (name or "").strip())
+    pid = pid.strip("-.")[:48]
+    return pid or "modpack"
+
+
+def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager") -> dict:
+    """安装 Modrinth 整合包：原版 → 加载器 → 整合包文件 → overrides → 版本 json。"""
+    data = read_mrpack(path)
+    deps = data.get("dependencies") or {}
+    mc_version = deps.get("minecraft")
+    if not mc_version:
+        raise LoaderError("整合包没有声明 Minecraft 版本（dependencies.minecraft）")
+
+    loader_id = ""
+    loader_version = ""
+    for key, lid in MRPACK_LOADERS.items():
+        if deps.get(key):
+            loader_id, loader_version = lid, str(deps[key])
+            break
+
+    pack_name = str(data.get("name") or os.path.splitext(os.path.basename(path))[0])
+    manager._status(f"整合包：{pack_name}（Minecraft {mc_version}）")
+    manager._log(f"开始安装整合包 {pack_name}：MC {mc_version}，加载器 {loader_id or '无'} {loader_version}")
+
+    # 1) 原版
+    os.makedirs(mc_dir, exist_ok=True)
+    version_data = install_version(mc_version, mc_dir, manager, status=manager._status)
+
+    # 2) 加载器
+    base_version = mc_version
+    if loader_id:
+        manager._status(f"安装 {LOADER_NAMES.get(loader_id, loader_id)} {loader_version}")
+        base_version = install_mod_loader(loader_id, mc_version, mc_dir,
+                                          loader_version, manager, version_data)
+
+    # 3) 整合包文件
+    items = []
+    skipped = 0
+    for f in data.get("files") or []:
+        env = (f.get("env") or {}).get("client")
+        if env == "unsupported":
+            skipped += 1
+            continue
+        downloads = [u for u in (f.get("downloads") or []) if u]
+        rel = str(f.get("path") or "")
+        if not downloads or not rel:
+            skipped += 1
+            continue
+        items.append(FileItem(
+            url=downloads[0],
+            path=_safe_join(mc_dir, rel),
+            size=f.get("fileSize"),
+            sha1=(f.get("hashes") or {}).get("sha1"),
+            kind="mod",
+            label=os.path.basename(rel),
+        ))
+    manager.begin_stage("下载整合包文件", len(items))
+    manager._status(f"下载整合包文件（{len(items)} 个）")
+    manager.download_all(items)
+
+    # 4) overrides
+    over = _extract_mrpack_overrides(path, mc_dir, manager)
+
+    # 5) 给 PCL 一个可启动的版本条目
+    pack_id = _sanitize_pack_id(pack_name)
+    vdir = os.path.join(mc_dir, "versions", pack_id)
+    os.makedirs(vdir, exist_ok=True)
+    vjson = {
+        "id": pack_id,
+        "inheritsFrom": base_version,
+        "type": "release",
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        "releaseTime": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime()),
+        "libraries": [],
+        "arguments": {"game": [], "jvm": []},
+        "modpack": {"name": pack_name, "versionId": data.get("versionId", "")},
+    }
+    _dump_json_atomic(os.path.join(vdir, f"{pack_id}.json"), vjson)
+
+    manager._log(f"整合包安装完成：{pack_id}（{len(items)} 个文件，overrides {over} 个）")
+    return {
+        "pack_id": pack_id,
+        "name": pack_name,
+        "mc_version": mc_version,
+        "loader": loader_id,
+        "loader_version": loader_version,
+        "files": len(items),
+        "skipped": skipped,
+        "overrides": over,
+    }
 
 
 # ═══════════════════════════════════════════════════════════════
