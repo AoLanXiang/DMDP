@@ -52,7 +52,11 @@ jobs:
 
       - name: 自检
         shell: cmd
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
+          chcp 65001 >nul
           cd pkg\DMDP-portable
           runtime\python.exe app\dmdp.py --selftest
           if errorlevel 1 exit /b 1
