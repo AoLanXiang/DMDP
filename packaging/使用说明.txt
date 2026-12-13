@@ -1,0 +1,28 @@
+DMDP 1.1.0 · Windows 绿色版（单入口 exe，免安装）
+==================================================
+
+【怎么用】
+1. 整个 DMDP-portable 文件夹解压出来
+2. 放到 PCL2（Plain Craft Launcher 2.exe）旁边，或任意有写权限的目录
+3. 双击 DMDP.exe
+
+【目录说明】
+DMDP.exe      启动器（入口），双击它就够了
+runtime\      自带的 Python 3.12 + PyQt6，删了程序就打不开
+app\          程序本体（dmdp.py / dmdp_engine.py）
+.minecraft\   第一次下载后自动生成，与 DMDP.exe 同级
+README.md     完整说明：路径逻辑、Mod 加载器、多线程模型
+
+【排错】
+带控制台启动（排错用）.bat   能看到完整报错
+自检（排错用）.bat           只检查环境（PyQt6/引擎/界面能否加载），不联网
+
+【找 PCL2】
+放在 PCL2 旁边时默认就用它的 .minecraft；放别处也行——
+设置页点「查找 PCL2」，会自动搜索 Plain Craft Launcher 2.exe 并指向它的 .minecraft。
+
+【注意】
+- 不需要安装 Python，不需要编译。
+- 装 Forge / NeoForge 需要 Java；检测不到时程序会自动下载 Mojang 运行时（约 50 MB）。
+- 首次运行 Windows 可能提示「未知发布者」，杀软也可能误报（没有代码签名），允许即可。
+- 体积大主要是因为 Qt6（PyQt6 的 Qt6 运行库约 230 MB），不是程序本身。

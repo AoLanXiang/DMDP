@@ -190,26 +190,35 @@ client.jar  23.0 MB
 
 ---
 
-## 六、打包（GitHub Actions，本地不用装依赖）
+## 六、打包（Linux 一条命令，Actions 同一套）
 
-本机没有 Windows 环境时，不要本地打包。把仓库推上 GitHub，让 Actions 出 exe：
-
-1. 新建仓库，把整个项目传上去（注意 `.github/workflows/build.yml` 是两级目录）。
-2. 打开 **Actions**，流水线会自动：
-   - 打一个带控制台的 `DMDP-selftest.exe`；
-   - 运行 `DMDP-selftest.exe --selftest`（验证 PyQt6、引擎、界面能加载）；
-   - 再打正式的 `DMDP.exe`；
-   - 输出 `SHA256.txt`；
-   - 上传 `DMDP-win64` 产物。
-3. 需要正式发版：**Releases → Create a new release**，tag 打 `v1.1.0`，构建完 exe 会自动挂到 Release。
-
-本地（有对应平台时）：
+发布产物不是在 Windows 上打出来的，也不需要 PyInstaller：用 python.org 的 embeddable
+Python 做运行时，NSIS 做外壳，mingw 编启动器，全程 Linux 可完成。
 
 ```bash
-pip install -r requirements.txt pyinstaller
-python build.py              # dist/DMDP.exe
-python build.py --console    # dist/DMDP-selftest.exe，可跑 --selftest
+bash packaging/build_linux.sh
 ```
+
+依赖：`python3`、`curl`、`unzip`、`zip`、`rsync`、`makensis`（NSIS）；有
+`x86_64-w64-mingw32-gcc` 就现编启动器，没有就用仓库里的 `packaging/DMDP-launcher.exe`。
+
+产物在 `dist/`：
+
+| 文件 | 说明 |
+|---|---|
+| `DMDP.exe` | 单文件版（NSIS 自解压，首次运行解到同级 `DMDP\`） |
+| `DMDP-<ver>-setup.exe` | 安装版 |
+| `DMDP-<ver>-win64-portable.zip` | 绿色包 |
+| `DMDP-<ver>.zip` | 源码包 |
+
+版本号只从 `dmdp_engine.py` 的 `APP_VERSION` 读，`packaging/*.nsi` 里的 `!define VERSION`
+由脚本自动替换，不用手改。
+
+GitHub Actions（`.github/workflows/build.yml`）跑的就是这个脚本：build 在
+`ubuntu-latest` 出四产物 → verify 在 `windows-latest` 解压绿色版跑 `--selftest` →
+打 tag 时发布 Release。**所以 CI 产物和本地发版产物是同一份配方、同一份代码。**
+
+`build.py`（PyInstaller）仅作备用，产出的 exe 与发布物不同，不要用于发版。
 
 ---
 
@@ -252,20 +261,19 @@ requirements.txt   运行依赖
 .github/workflows/build.yml   GitHub Actions 自动构建
 ```
 
-## 更新检查（GitHub 优先，Gitee 兜底）
+## 更新检查（Gitee 优先，GitHub 兜底）
 
 查询顺序：
 
-1. `https://api.github.com/repos/AoLanXiang/DMDP/releases/latest`（超时 8 秒）
-2. 拿不到（被墙、超时、仓库还没建）就退到 `https://gitee.com/api/v5/repos/AoLanXiang/DMDP/releases/latest`（超时 15 秒）
+1. `https://gitee.com/api/v5/repos/AoLanXiang/DMDP/releases/latest`（超时 6 秒）
+2. 拿不到（超时、限流、仓库没建）就退到 `https://api.github.com/repos/AoLanXiang/DMDP/releases/latest`（超时 8 秒）
 
 仓库路径写在 `dmdp.py` 的 `UpdateChecker.REPO`，可用环境变量 `DMDP_REPO` 覆盖。
 两个源都不通时只报错误、不误报「已是最新」。
 
 tag 用 `v1.1.0` 没问题：代码会剥掉 `v`/`V`，也认 `release-1.1.0`，并区分 `1.1.0-beta.1` 与正式版。
 
-> 注意：GitHub 优先意味着国内网络下通常会先卡 8 秒再落到 Gitee。如果嫌慢，
-> 把 `SOURCES` 里两条顺序对调即可，一行改动。
+> Gitee 优先是 v1.2.1 起改的：国内实测 0.5 秒返回，GitHub 经常会卡满超时。
 
 ## 关于发版
 
@@ -273,3 +281,10 @@ tag 用 `v1.1.0` 没问题：代码会剥掉 `v`/`V`，也认 `release-1.1.0`，
 发版用的上传脚本和给接手者看的内部说明**不随源码分发**，由维护者单独保存。
 
 发版时请确保 release 附件里有一个准确命名为 `DMDP.exe` 的文件 —— 程序自更新按这个名字找直链。
+
+## Code signing policy
+
+Free code signing on Windows provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers and reviewers: [@AoLanXiang](https://github.com/AoLanXiang)
+- Approvers: [@AoLanXiang](https://github.com/AoLanXiang)

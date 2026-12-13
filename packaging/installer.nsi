@@ -1,7 +1,8 @@
 Unicode true
 !include "MUI2.nsh"
-Name "DMDP 1.2.2"
-OutFile "DMDP-1.2.2-setup.exe"
+!define VERSION "1.2.2"
+Name "DMDP ${VERSION}"
+OutFile "DMDP-${VERSION}-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\DMDP"
 InstallDirRegKey HKCU "Software\DMDP" "InstallDir"
 RequestExecutionLevel user
@@ -24,7 +25,7 @@ Section "Install"
   CreateShortCut "$SMPROGRAMS\DMDP\DMDP.lnk" "$INSTDIR\DMDP.exe"
   CreateShortCut "$SMPROGRAMS\DMDP\卸载 DMDP.lnk" "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "DisplayName" "DMDP"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "DisplayVersion" "1.2.2"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "Publisher" "AoLanXiang"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "DisplayIcon" "$INSTDIR\DMDP.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\DMDP" "UninstallString" '"$INSTDIR\uninstall.exe"'

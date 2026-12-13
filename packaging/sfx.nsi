@@ -1,5 +1,6 @@
 Unicode true
-Name "DMDP 1.2.2"
+!define VERSION "1.2.2"
+Name "DMDP ${VERSION}"
 OutFile "DMDP.exe.new"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -12,7 +13,7 @@ Section "Main"
     FileOpen $0 "$EXEDIR\DMDP\VERSION" r
     FileRead $0 $1
     FileClose $0
-    StrCmp $1 "1.2.2" 0 reextract
+    StrCmp $1 "${VERSION}" 0 reextract
     Goto launch
   reextract:
     RMDir /r "$EXEDIR\DMDP"
@@ -20,7 +21,7 @@ Section "Main"
     SetOutPath "$EXEDIR\DMDP"
     File /r "payload\*"
     FileOpen $0 "$EXEDIR\DMDP\VERSION" w
-    FileWrite $0 "1.2.2"
+    FileWrite $0 "${VERSION}"
     FileClose $0
   launch:
     SetOutPath "$EXEDIR"
