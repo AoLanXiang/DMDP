@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     # 发布产物在 Linux 上打（embeddable Python + NSIS 交叉打包），与本地发版同一套配方
