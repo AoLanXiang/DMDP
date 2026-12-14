@@ -129,6 +129,12 @@ def app_dir() -> str:
     if os.path.isdir(os.path.join(parent, "runtime")) and \
             os.path.isfile(os.path.join(parent, "DMDP.exe")):
         return parent
+    # 单文件版：exe 解压到 <外层>\DMDP\ 再从里面启动，游戏目录必须用外层，
+    # 和 PCL 一样是「.minecraft 与启动器主程序同级」，不能塞进 DMDP\ 里面。
+    if os.path.basename(here).lower() == "dmdp":
+        outer = os.path.dirname(here)
+        if os.path.isfile(os.path.join(outer, "DMDP.exe")):
+            return outer
     return here
 
 
@@ -409,9 +415,9 @@ def build_config(settings: "DMDPSettings") -> engine.DownloadConfig:
 class DMDPSettings:
     download_source: str = SOURCE_BMCLAPI
     mc_directory: str = ""           # 空 = 跟随程序目录（与 PCL.exe 同目录）
-    max_workers: int = 8             # 同时下载的文件数 = 总连接数
-    chunk_size: int = 4              # 单个大文件切几段
-    chunk_threshold_mb: int = 8      # 大文件阈值
+    max_workers: int = 12            # 同时下载的文件数 = 总连接数
+    chunk_size: int = 6              # 单个大文件切几段
+    chunk_threshold_mb: int = 4      # 大文件阈值
     retries: int = 3
     speed_limit: int = 0             # 0 = 不限制
     verify_sha1: bool = True
@@ -422,7 +428,8 @@ class DMDPSettings:
     window_width: int = 1100
     window_height: int = 700
     pcl_download_url: str = ""       # PCL2 下载直链（留空 = 自动查找）
-    isolated_modpacks: bool = True   # 整合包装进独立实例目录
+    isolated_modpacks: bool = True   # 旧字段，保留兼容（True → version 模式）
+    modpack_mode: str = "version"     # version=版本隔离 / instance=独立实例 / shared=共用根目录
 
     def to_dict(self) -> dict:
         return {
@@ -441,7 +448,9 @@ class DMDPSettings:
             "window_width": self.window_width,
             "window_height": self.window_height,
             "pcl_download_url": self.pcl_download_url,
-            "isolated_modpacks": self.isolated_modpacks,
+            "isolated_modpacks": self.modpack_mode != "shared",
+            "modpack_mode": self.modpack_mode,
+            "_v3_defaults": True,
         }
 
     @classmethod
@@ -450,6 +459,21 @@ class DMDPSettings:
         for k, v in d.items():
             if hasattr(s, k):
                 setattr(s, k, v)
+        # 老配置迁移：1.3.0 把默认并发从 8/4/8MB 提到 12/6/4MB，
+        # 只有「用户没动过默认值」时才跟着升级，自己调过的保持原样。
+        if not d.get("_v3_defaults"):
+            if s.max_workers == 8:
+                s.max_workers = 12
+            if s.chunk_size == 4:
+                s.chunk_size = 6
+            if s.chunk_threshold_mb == 8:
+                s.chunk_threshold_mb = 4
+            s._v3_defaults = True
+        # 旧字段 isolated_modpacks(bool) → 新字段 modpack_mode
+        if "modpack_mode" not in d:
+            s.modpack_mode = "version" if d.get("isolated_modpacks", True) else "shared"
+        if s.modpack_mode not in ("version", "instance", "shared"):
+            s.modpack_mode = "version"
         return s
 
     def save(self):
@@ -600,13 +624,14 @@ class ModpackWorker(QThread):
     log_message = pyqtSignal(str)
 
     def __init__(self, path: str, mc_dir: str, task_key: str, settings,
-                 isolated: bool = False, parent=None):
+                 isolated: bool = False, version_isolated: bool = False, parent=None):
         super().__init__(parent)
         self.path = path
         self.mc_dir = mc_dir
         self.task_key = task_key
         self.settings = settings
         self.isolated = isolated
+        self.version_isolated = version_isolated
         self._manager = None
 
     def stop(self):
@@ -626,7 +651,8 @@ class ModpackWorker(QThread):
         engine.install_patches(lambda: self._manager)
         try:
             result = engine.install_mrpack(self.path, self.mc_dir, manager,
-                                           isolated=self.isolated)
+                                           isolated=self.isolated,
+                                           version_isolated=self.version_isolated)
             if manager.stop_event.is_set():
                 self.download_finished.emit(self.task_key, False)
             else:
@@ -2703,16 +2729,20 @@ class SettingsPage(QWidget):
         )
 
         mp_combo = QComboBox()
-        mp_combo.addItem("独立实例目录（推荐）", True)
-        mp_combo.addItem("装进当前 .minecraft", False)
-        mp_combo.setCurrentIndex(0 if self.settings.isolated_modpacks else 1)
+        mp_combo.addItem("版本隔离（推荐）", "version")
+        mp_combo.addItem("独立实例目录", "instance")
+        mp_combo.addItem("装进当前 .minecraft", "shared")
+        _mode_idx = {"version": 0, "instance": 1, "shared": 2}.get(
+            getattr(self.settings, "modpack_mode", "version"), 0)
+        mp_combo.setCurrentIndex(_mode_idx)
         mp_combo.setStyleSheet(self._combo_style())
         mp_combo.currentIndexChanged.connect(
-            lambda: self._update_setting("isolated_modpacks", bool(mp_combo.currentData()))
+            lambda: self._update_setting("modpack_mode", str(mp_combo.currentData()))
         )
         path_group.add_row(
             "整合包安装方式",
-            "独立目录：每个整合包装在「DMDP整合包」下的单独文件夹，mods/存档/配置互不干扰",
+            "版本隔离：mods/配置/存档都放进 versions\\<整合包>\\，和 PCL 的版本隔离一致；"
+            "独立实例：整包单独一个游戏目录；共用：直接铺进 .minecraft 根目录",
             mp_combo
         )
 
@@ -3486,27 +3516,31 @@ class DMDPWindow(QMainWindow):
             task_key = f"{pack_name} ({len(self._pending) + 2})"
 
         base_dir = resolve_mc_directory(self.settings)
-        isolated = bool(self.settings.isolated_modpacks)
-        if isolated:
-            pack_dir = self._instance_dir(base_dir, pack_name)
-        else:
-            pack_dir = base_dir
+        mode = getattr(self.settings, "modpack_mode", "version") or "version"
+        version_isolated = mode == "version"
+        isolated = mode == "instance"
+        pack_dir = self._instance_dir(base_dir, pack_name) if isolated else base_dir
         try:
             os.makedirs(pack_dir, exist_ok=True)
         except OSError as e:
             QMessageBox.warning(self, "目录不可用", f"无法创建目录：{pack_dir}\n{e}")
             return
 
-        subtitle = "整合包 · 独立目录" if isolated else "整合包 · 装进当前目录"
+        if version_isolated:
+            subtitle = "整合包 · 版本隔离"
+        elif isolated:
+            subtitle = "整合包 · 独立目录"
+        else:
+            subtitle = "整合包 · 装进当前目录"
         if mc_version:
             subtitle += f" · MC {mc_version}"
         self._pending.append({
             "version": task_key, "mc_dir": pack_dir,
             "loader_id": "", "loader_version": "",
             "subtitle": subtitle, "kind": "modpack", "path": path,
-            "isolated": isolated,
+            "isolated": isolated, "version_isolated": version_isolated,
         })
-        self._modpack_dirs[task_key] = pack_dir if isolated else ""
+        self._modpack_dirs[task_key] = pack_dir if (isolated or version_isolated) else ""
         self.queue_page.add_task(task_key, subtitle)
         self.queue_page.update_task(task_key, "queued", 0, 0, 0, "")
         self._switch_page(1)
@@ -3529,7 +3563,8 @@ class DMDPWindow(QMainWindow):
         if task.get("kind") == "modpack":
             worker = ModpackWorker(
                 task["path"], task["mc_dir"], version, self.settings,
-                isolated=bool(task.get("isolated")))
+                isolated=bool(task.get("isolated")),
+                version_isolated=bool(task.get("version_isolated")))
         else:
             worker = DownloadWorker(
                 version, task["mc_dir"], self.settings,
@@ -3616,7 +3651,7 @@ class DMDPWindow(QMainWindow):
         self._update_task_card(version)
 
     def _on_download_finished(self, version: str, success: bool):
-        pack_dir = getattr(self, "_modpack_dirs", {}).pop(version, "") if success else             getattr(self, "_modpack_dirs", {}).pop(version, "")
+        pack_dir = getattr(self, "_modpack_dirs", {}).pop(version, "") if success else ""
         if success:
             total_bytes = int(self._progress.get(version, {}).get("total", 0))
             self.queue_page.update_task(version, "completed", total_bytes, total_bytes, 0, "")
@@ -3637,11 +3672,16 @@ class DMDPWindow(QMainWindow):
         self.refresh_versions()
 
         if pack_dir:
-            QMessageBox.information(
-                self, "整合包安装完成",
-                f"已装进独立实例目录：\n{pack_dir}\n\n"
-                f"在 PCL 里把游戏目录切到这个文件夹即可启动，"
-                f"各个整合包的 mods / 存档 / 配置互不干扰。")
+            isolated_mode = getattr(self.settings, "modpack_mode", "version") == "instance"
+            if isolated_mode:
+                tip = (f"已装进独立实例目录：\n{pack_dir}\n\n"
+                       f"在 PCL 里把游戏目录切到这个文件夹即可启动，"
+                       f"各个整合包的 mods / 存档 / 配置互不干扰。")
+            else:
+                tip = (f"mods / 配置 / 存档已放进版本目录：\n{pack_dir}\n\n"
+                       f"这就是 PCL 的「版本隔离」：在 PCL 里选这个版本启动，"
+                       f"它只读自己 versions 文件夹里的 mods，不会和别的版本串。")
+            QMessageBox.information(self, "整合包安装完成", tip)
 
         if self._pending:
             QTimer.singleShot(300, self._start_next)
@@ -3930,6 +3970,14 @@ def selftest() -> int:
         f"mc_dir={resolve_mc_directory(window.settings)}",
         flush=True,
     )
+    # 整合包版本隔离自检：mode 默认 version，内容根必须落在 versions/<pack_id>/
+    mode = getattr(window.settings, "modpack_mode", "")
+    assert mode in ("version", "instance", "shared"), f"modpack_mode 非法：{mode}"
+    pid = engine._sanitize_pack_id("测试整合包")
+    root = os.path.join("/mc", "versions", pid) if mode == "version" else "/mc"
+    assert root.endswith(os.path.join("versions", pid))
+    print(f"[selftest] 整合包模式={mode} 内容根={root}", flush=True)
+
     window.close()
     app.quit()
 

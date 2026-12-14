@@ -1,6 +1,6 @@
 Unicode true
 !include "MUI2.nsh"
-!define VERSION "1.2.3"
+!define VERSION "1.3.0"
 Name "DMDP ${VERSION}"
 OutFile "DMDP-${VERSION}-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\DMDP"
