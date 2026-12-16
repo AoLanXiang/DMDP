@@ -102,7 +102,13 @@ find "$QT"/Qt6/plugins -type d -empty -delete
 printf 'python312.zip\n.\n..\\app\nLib\\site-packages\nimport site\n' > "$PORT/runtime/python312._pth"
 
 # 3) 程序文件
-cp dmdp.py dmdp_engine.py ui_icons.py README.md LICENSE "$PORT/app/"
+cp dmdp.py dmdp_ui.py dmdp_engine.py ui_icons.py README.md LICENSE "$PORT/app/"
+# DuckUI 底盘随 app 一起打包（对外不单独交付这个库）
+rm -rf "$PORT/app/duckui"
+DUCKUI_SRC="${DUCKUI_SRC:-vendor/duckui}"
+[ -d "$DUCKUI_SRC" ] || DUCKUI_SRC="/home/user/.doubao/agent_mode/workspace/toolkit/duckui/duckui"
+cp -a "$DUCKUI_SRC" "$PORT/app/duckui"
+find "$PORT/app/duckui" -name __pycache__ -type d -prune -exec rm -rf {} + 2>/dev/null || true
 mkdir -p "$PORT/app/assets"
 cp assets/app.png assets/app.ico assets/app-512.png "$PORT/app/assets/" 2>/dev/null || true
 cp packaging/使用说明.txt packaging/带控制台启动（排错用）.bat packaging/自检（排错用）.bat "$PORT/"
@@ -127,6 +133,8 @@ for kind in sfx inst; do
   d="$WORK/$kind"; mkdir -p "$d"
   cp -al "$PORT/." "$d/payload/" 2>/dev/null || cp -a "$PORT/." "$d/payload/"
 done
+cp packaging/app.ico "$WORK/sfx/app.ico"
+cp packaging/app.ico "$WORK/inst/app.ico"
 sed "s/^!define VERSION .*/!define VERSION \"$VER\"/" packaging/sfx.nsi > "$WORK/sfx/sfx.nsi"
 sed "s/^!define VERSION .*/!define VERSION \"$VER\"/" packaging/installer.nsi > "$WORK/inst/installer.nsi"
 ( cd "$WORK/sfx" && makensis -V2 sfx.nsi >/dev/null )

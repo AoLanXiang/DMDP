@@ -60,7 +60,7 @@ from minecraft_launcher_lib.natives import get_natives, extract_natives_file
 # ═══════════════════════════════════════════════════════════════
 
 APP_NAME = "DMDP"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.3.1"
 USER_AGENT = f"DMDP/{APP_VERSION}"
 
 SOURCE_BMCLAPI = "bmclapi"
@@ -113,7 +113,7 @@ class LoaderError(Exception):
 @dataclass
 class DownloadConfig:
     source: str = SOURCE_BMCLAPI
-    max_workers: int = 8          # 同时下载的文件数 = 同时使用的连接总数
+    max_workers: int = 12         # 同时下载的文件数 = 同时使用的连接总数
     chunk_size: int = 4           # 单个大文件切成几段
     chunk_threshold_mb: int = 8   # 大于多少 MB 才分片
     retries: int = 3
@@ -364,7 +364,7 @@ class DownloadManager:
                  on_status: Optional[Callable[[str], None]] = None,
                  on_log: Optional[Callable[[str], None]] = None):
         self.config = config
-        self.max_workers = max(1, min(64, int(config.max_workers or 8)))
+        self.max_workers = max(1, min(64, int(config.max_workers or 12)))
         self.chunk_size = max(1, min(16, int(config.chunk_size or 4)))
         self.threshold = max(0, int(config.chunk_threshold_mb or 0)) * 1024 * 1024
         self.retries = max(0, min(10, int(config.retries or 0)))
@@ -1680,7 +1680,7 @@ def _sanitize_pack_id(name: str) -> str:
 
 
 def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
-                   isolated: bool = False) -> dict:
+                   isolated: bool = False, version_isolated: bool = False) -> dict:
     """安装 Modrinth 整合包：原版 → 加载器 → 整合包文件 → overrides → 版本 json。"""
     data = read_mrpack(path)
     deps = data.get("dependencies") or {}
@@ -1696,6 +1696,10 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
             break
 
     pack_name = str(data.get("name") or os.path.splitext(os.path.basename(path))[0])
+    pack_id = _sanitize_pack_id(pack_name)
+    # 版本隔离：mods/config/saves 等全部落在 versions/<pack_id>/ 里，
+    # 和 PCL 的「版本隔离」一个意思，多个整合包共用一份 .minecraft 也互不干扰。
+    content_root = os.path.join(mc_dir, "versions", pack_id) if version_isolated else mc_dir
     manager._status(f"整合包：{pack_name}（Minecraft {mc_version}）")
     manager._log(f"开始安装整合包 {pack_name}：MC {mc_version}，加载器 {loader_id or '无'} {loader_version}")
 
@@ -1725,7 +1729,7 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
             continue
         items.append(FileItem(
             url=downloads[0],
-            path=_safe_join(mc_dir, rel),
+            path=_safe_join(content_root, rel),
             size=f.get("fileSize"),
             sha1=(f.get("hashes") or {}).get("sha1"),
             kind="mod",
@@ -1736,10 +1740,10 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
     manager.download_all(items)
 
     # 4) overrides
-    over = _extract_mrpack_overrides(path, mc_dir, manager)
+    os.makedirs(content_root, exist_ok=True)
+    over = _extract_mrpack_overrides(path, content_root, manager)
 
     # 5) 给 PCL 一个可启动的版本条目
-    pack_id = _sanitize_pack_id(pack_name)
     vdir = os.path.join(mc_dir, "versions", pack_id)
     os.makedirs(vdir, exist_ok=True)
     vjson = {
@@ -1753,6 +1757,19 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
         "modpack": {"name": pack_name, "versionId": data.get("versionId", "")},
     }
     _dump_json_atomic(os.path.join(vdir, f"{pack_id}.json"), vjson)
+
+    if version_isolated:
+        _dump_json_atomic(os.path.join(vdir, "instance.json"), {
+            "name": pack_name,
+            "pack_id": pack_id,
+            "mc_version": mc_version,
+            "loader": loader_id,
+            "loader_version": loader_version,
+            "version_id": pack_id,
+            "mode": "version-isolated",
+            "source": os.path.basename(path),
+            "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
 
     if isolated:
         # 独立实例目录：写一份元信息，方便以后做实例管理/启动
@@ -1777,6 +1794,8 @@ def install_mrpack(path: str, mc_dir: str, manager: "DownloadManager",
         "files": len(items),
         "skipped": skipped,
         "overrides": over,
+        "version_isolated": version_isolated,
+        "content_root": content_root,
     }
 
 

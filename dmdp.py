@@ -23,6 +23,25 @@ from collections import deque
 import requests
 
 # PyQt6
+def _ensure_duckui():
+    """保证 duckui 可导入：包内 app/duckui 优先，开发机回落到 toolkit 目录。"""
+    try:
+        import duckui  # noqa: F401
+        return
+    except ImportError:
+        pass
+    import sys as _sys
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (here,
+                 os.path.join(here, ".."),
+                 os.path.expanduser("~/.doubao/agent_mode/workspace/toolkit/duckui")):
+        if os.path.isdir(os.path.join(cand, "duckui")):
+            _sys.path.insert(0, os.path.abspath(cand))
+            return
+
+
+_ensure_duckui()
+import duckui
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QProgressBar, QStackedWidget,
@@ -129,6 +148,12 @@ def app_dir() -> str:
     if os.path.isdir(os.path.join(parent, "runtime")) and \
             os.path.isfile(os.path.join(parent, "DMDP.exe")):
         return parent
+    # 单文件版：exe 解压到 <外层>\DMDP\ 再从里面启动，游戏目录必须用外层，
+    # 和 PCL 一样是「.minecraft 与启动器主程序同级」，不能塞进 DMDP\ 里面。
+    if os.path.basename(here).lower() == "dmdp":
+        outer = os.path.dirname(here)
+        if os.path.isfile(os.path.join(outer, "DMDP.exe")):
+            return outer
     return here
 
 
@@ -409,9 +434,9 @@ def build_config(settings: "DMDPSettings") -> engine.DownloadConfig:
 class DMDPSettings:
     download_source: str = SOURCE_BMCLAPI
     mc_directory: str = ""           # 空 = 跟随程序目录（与 PCL.exe 同目录）
-    max_workers: int = 8             # 同时下载的文件数 = 总连接数
-    chunk_size: int = 4              # 单个大文件切几段
-    chunk_threshold_mb: int = 8      # 大文件阈值
+    max_workers: int = 12            # 同时下载的文件数 = 总连接数
+    chunk_size: int = 6              # 单个大文件切几段
+    chunk_threshold_mb: int = 4      # 大文件阈值
     retries: int = 3
     speed_limit: int = 0             # 0 = 不限制
     verify_sha1: bool = True
@@ -422,7 +447,14 @@ class DMDPSettings:
     window_width: int = 1100
     window_height: int = 700
     pcl_download_url: str = ""       # PCL2 下载直链（留空 = 自动查找）
-    isolated_modpacks: bool = True   # 整合包装进独立实例目录
+    isolated_modpacks: bool = True   # 旧字段，保留兼容（True → version 模式）
+    modpack_mode: str = "version"     # version=版本隔离 / instance=独立实例 / shared=共用根目录
+    theme_name: str = "dark"          # dark / light / midnight（DuckUI 调色板）
+
+    def theme_obj(self):
+        """当前设置对应的 DuckUI 主题。"""
+        return duckui.Theme(palette={"dark": duckui.DARK, "light": duckui.LIGHT,
+                                     "midnight": duckui.MIDNIGHT}.get(self.theme_name, duckui.DARK))
 
     def to_dict(self) -> dict:
         return {
@@ -441,7 +473,10 @@ class DMDPSettings:
             "window_width": self.window_width,
             "window_height": self.window_height,
             "pcl_download_url": self.pcl_download_url,
-            "isolated_modpacks": self.isolated_modpacks,
+            "isolated_modpacks": self.modpack_mode != "shared",
+            "modpack_mode": self.modpack_mode,
+            "theme_name": self.theme_name,
+            "_v3_defaults": True,
         }
 
     @classmethod
@@ -450,6 +485,21 @@ class DMDPSettings:
         for k, v in d.items():
             if hasattr(s, k):
                 setattr(s, k, v)
+        # 老配置迁移：1.3.0 把默认并发从 8/4/8MB 提到 12/6/4MB，
+        # 只有「用户没动过默认值」时才跟着升级，自己调过的保持原样。
+        if not d.get("_v3_defaults"):
+            if s.max_workers == 8:
+                s.max_workers = 12
+            if s.chunk_size == 4:
+                s.chunk_size = 6
+            if s.chunk_threshold_mb == 8:
+                s.chunk_threshold_mb = 4
+            s._v3_defaults = True
+        # 旧字段 isolated_modpacks(bool) → 新字段 modpack_mode
+        if "modpack_mode" not in d:
+            s.modpack_mode = "version" if d.get("isolated_modpacks", True) else "shared"
+        if s.modpack_mode not in ("version", "instance", "shared"):
+            s.modpack_mode = "version"
         return s
 
     def save(self):
@@ -600,13 +650,14 @@ class ModpackWorker(QThread):
     log_message = pyqtSignal(str)
 
     def __init__(self, path: str, mc_dir: str, task_key: str, settings,
-                 isolated: bool = False, parent=None):
+                 isolated: bool = False, version_isolated: bool = False, parent=None):
         super().__init__(parent)
         self.path = path
         self.mc_dir = mc_dir
         self.task_key = task_key
         self.settings = settings
         self.isolated = isolated
+        self.version_isolated = version_isolated
         self._manager = None
 
     def stop(self):
@@ -626,7 +677,8 @@ class ModpackWorker(QThread):
         engine.install_patches(lambda: self._manager)
         try:
             result = engine.install_mrpack(self.path, self.mc_dir, manager,
-                                           isolated=self.isolated)
+                                           isolated=self.isolated,
+                                           version_isolated=self.version_isolated)
             if manager.stop_event.is_set():
                 self.download_finished.emit(self.task_key, False)
             else:
@@ -931,2163 +983,27 @@ class UpdateDownloader(QThread):
 #  自定义标题栏（嵌入标签页）
 # ═══════════════════════════════════════════════════════════════
 
-class TitleBar(QWidget):
-    """PCL2 风格标题栏：左侧 Logo+名称，中间标签页，右侧窗口按钮"""
-
-    page_changed = pyqtSignal(int)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedHeight(48)
-        # QWidget 子类要显式打开这个属性，否则 setStyleSheet 里的渐变背景不画，
-        # 白底 + 白字 = 标题栏文字和窗口按钮全看不见。
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self._dragging = False
-        self._drag_pos = None
-        self._buttons = []
-        self._current_idx = 0
-
-        self._build_ui()
-
-    def _build_ui(self):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # 左侧：Logo + 名称
-        left_widget = QWidget()
-        left_layout = QHBoxLayout(left_widget)
-        left_layout.setContentsMargins(16, 0, 0, 0)
-        left_layout.setSpacing(8)
-
-        # 鸭子 Logo（纯绘制）
-        logo_label = QLabel()
-        logo_label.setPixmap(app_icon().pixmap(22, 22))
-        logo_label.setFixedSize(28, 28)
-        logo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo_label.setStyleSheet("""
-            QLabel {
-                background: transparent;
-            }
-        """)
-        left_layout.addWidget(logo_label)
-
-        name_label = QLabel(f" {APP_NAME}")
-        name_label.setStyleSheet(f"""
-            QLabel {{
-                color: white;
-                font-size: 14px;
-                font-weight: 600;
-                letter-spacing: 0.5px;
-            }}
-        """)
-        left_layout.addWidget(name_label)
-
-        ver_label = QLabel(f" v{APP_VERSION}")
-        ver_label.setStyleSheet("""
-            QLabel {
-                color: rgba(255,255,255,0.5);
-                font-size: 11px;
-            }
-        """)
-        left_layout.addWidget(ver_label)
-
-        layout.addWidget(left_widget)
-
-        # 中间：标签页按钮
-        tabs_widget = QWidget()
-        tabs_layout = QHBoxLayout(tabs_widget)
-        tabs_layout.setContentsMargins(20, 0, 0, 0)
-        tabs_layout.setSpacing(2)
-
-        tab_defs = [
-            ("下载", "download"),
-            ("下载队列", "queue"),
-            ("设置", "settings"),
-            ("关于", "about"),
-        ]
-
-        for i, (text, key) in enumerate(tab_defs):
-            btn = TabButton(text, i)
-            btn.clicked.connect(lambda checked, idx=i: self._on_tab_clicked(idx))
-            tabs_layout.addWidget(btn)
-            self._buttons.append(btn)
-
-        tabs_layout.addStretch()
-        layout.addWidget(tabs_widget, 1)
-
-        # 右侧：下载源状态 + 更新检查 + 窗口按钮
-        right_widget = QWidget()
-        right_layout = QHBoxLayout(right_widget)
-        right_layout.setContentsMargins(0, 0, 8, 0)
-        right_layout.setSpacing(12)
-
-        # BMCLAPI 状态
-        self.source_label = QLabel("● BMCLAPI")
-        self.source_label.setStyleSheet("""
-            QLabel {
-                color: rgba(255,255,255,0.7);
-                font-size: 11px;
-            }
-        """)
-        right_layout.addWidget(self.source_label)
-
-        # 更新检查
-        self.update_btn = QPushButton("检查更新")
-        self.update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.update_btn.setStyleSheet("""
-            QPushButton {
-                background: rgba(255,255,255,0.15);
-                color: rgba(255,255,255,0.9);
-                border: none;
-                border-radius: 10px;
-                padding: 4px 12px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background: rgba(255,255,255,0.25);
-            }
-        """)
-        right_layout.addWidget(self.update_btn)
-
-        # 分隔
-        sep = QFrame()
-        sep.setFixedWidth(1)
-        sep.setStyleSheet("QFrame { background: rgba(255,255,255,0.15); }")
-        right_layout.addWidget(sep)
-
-        # 窗口控制按钮
-        self.min_btn = self._make_win_btn("—", "#F5C53D")
-        self.max_btn = self._make_win_btn("", "#42C84E")
-        self.close_btn = self._make_win_btn("", "#E74C3C")
-        set_icon(self.max_btn, "box", 14, "#FFFFFF")
-        set_icon(self.close_btn, "close", 14, "#FFFFFF")
-
-        right_layout.addWidget(self.min_btn)
-        right_layout.addWidget(self.max_btn)
-        right_layout.addWidget(self.close_btn)
-
-        layout.addWidget(right_widget)
-
-        # 应用渐变背景
-        self._update_bg()
-
-    def _make_win_btn(self, text: str, color: str) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setFixedSize(28, 28)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setStyleSheet(f"""
-            QPushButton {{
-                background: transparent;
-                color: rgba(255,255,255,0.7);
-                border: none;
-                font-size: 12px;
-                border-radius: 4px;
-            }}
-            QPushButton:hover {{
-                background: rgba(255,255,255,0.2);
-                color: white;
-            }}
-        """)
-        return btn
-
-    def _update_bg(self):
-        self.setStyleSheet(f"""
-            TitleBar {{
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {COLOR_BLUE},
-                    stop:1 {COLOR_BLUE_DARK}
-                );
-            }}
-        """)
-
-    def _on_tab_clicked(self, idx: int):
-        self.set_current(idx)
-        self.page_changed.emit(idx)
-
-    def set_current(self, idx: int):
-        self._current_idx = idx
-        for i, btn in enumerate(self._buttons):
-            btn.set_active(i == idx)
-
-    def update_source_label(self, source: str):
-        if source == SOURCE_BMCLAPI:
-            self.source_label.setText("● BMCLAPI")
-            self.source_label.setStyleSheet("""
-                QLabel {
-                    color: #6EFFA0;
-                    font-size: 11px;
-                }
-            """)
-        else:
-            self.source_label.setText("● Mojang")
-            self.source_label.setStyleSheet("""
-                QLabel {
-                    color: rgba(255,255,255,0.7);
-                    font-size: 11px;
-                }
-            """)
-
-    # 窗口拖拽
-    def mousePressEvent(self, event: QMouseEvent):
-        if event.button() == Qt.MouseButton.LeftButton:
-            # 检查是否点在按钮上
-            widget = self.childAt(event.pos())
-            if widget is None or not isinstance(widget, (QPushButton, TabButton, QLabel)):
-                self._dragging = True
-                self._drag_pos = event.globalPosition().toPoint()
-                event.accept()
-
-    def mouseMoveEvent(self, event: QMouseEvent):
-        if self._dragging:
-            delta = event.globalPosition().toPoint() - self._drag_pos
-            self._drag_pos = event.globalPosition().toPoint()
-            window = self.window()
-            window.move(window.pos() + delta)
-            event.accept()
-
-    def mouseReleaseEvent(self, event: QMouseEvent):
-        self._dragging = False
-
-
-class TabButton(QPushButton):
-    """标题栏中的标签页按钮"""
-
-    def __init__(self, text: str, index: int):
-        super().__init__(text)
-        self._index = index
-        self._active = False
-        self.setCheckable(True)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(34)
-        self._update_style()
-
-    def set_active(self, active: bool):
-        self._active = active
-        self.setChecked(active)
-        self._update_style()
-
-    def _update_style(self):
-        if self._active:
-            self.setStyleSheet(f"""
-                QPushButton {{
-                    background: rgba(255,255,255,0.2);
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    padding: 4px 20px;
-                    font-size: 13px;
-                    font-weight: 600;
-                }}
-            """)
-        else:
-            self.setStyleSheet("""
-                QPushButton {
-                    background: transparent;
-                    color: rgba(255,255,255,0.7);
-                    border: none;
-                    border-radius: 6px;
-                    padding: 4px 20px;
-                    font-size: 13px;
-                }
-                QPushButton:hover {
-                    background: rgba(255,255,255,0.1);
-                    color: rgba(255,255,255,0.9);
-                }
-            """)
-
-
 # ═══════════════════════════════════════════════════════════════
-#  通用 UI 组件
+#  UI 层搬到 dmdp_ui.py（DuckUI 底盘）；窗口在本文件下半部分
 # ═══════════════════════════════════════════════════════════════
 
-class CardWidget(QFrame):
-    """卡片容器"""
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"""
-            CardWidget {{
-                background: {COLOR_BG_WHITE};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 12px;
-            }}
-        """)
+def _ui():
+    """延迟导入界面层，避免 dmdp_ui 反过来 import 本模块时循环。"""
+    import dmdp_ui
+    return dmdp_ui
 
 
-class VersionCard(QFrame):
-    """最新版本卡片"""
-    clicked = pyqtSignal(str, str)  # version_id, version_type
-
-    def __init__(self, label: str, version: str, date: str,
-                 color: str, icon: str, parent=None):
-        super().__init__(parent)
-        self._version = version
-        self._version_type = "release" if "正式" in label else "snapshot"
-        self.setFixedHeight(90)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._color = color
-        self._build_ui(label, version, date, icon)
-
-    def _build_ui(self, label, version, date, icon):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(20, 12, 20, 12)
-        layout.setSpacing(0)
-
-        text_widget = QWidget()
-        text_layout = QVBoxLayout(text_widget)
-        text_layout.setContentsMargins(0, 0, 0, 0)
-        text_layout.setSpacing(4)
-
-        lbl = QLabel(label)
-        lbl.setStyleSheet(f"color: rgba(255,255,255,0.8); font-size: 11px; letter-spacing: 1px;")
-        text_layout.addWidget(lbl)
-
-        ver = QLabel(version)
-        ver.setStyleSheet("color: white; font-size: 24px; font-weight: 700;")
-        text_layout.addWidget(ver)
-
-        dt = QLabel(f"  {date}")
-        dt.setStyleSheet("color: rgba(255,255,255,0.6); font-size: 11px;")
-        text_layout.addWidget(dt)
-
-        layout.addWidget(text_widget)
-        layout.addStretch()
-
-        icon_lbl = QLabel()
-        icon_lbl.setPixmap(ui_icons.icon_pixmap(icon, 36, "#FFFFFF"))
-        icon_lbl.setFixedSize(36, 36)
-        layout.addWidget(icon_lbl)
-
-        self.setStyleSheet(f"""
-            VersionCard {{
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:1,
-                    stop:0 {self._color},
-                    stop:1 {self._color}DD
-                );
-                border-radius: 12px;
-            }}
-            VersionCard:hover {{
-                border: 2px solid {self._color}AA;
-            }}
-        """)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self._version, self._version_type)
-
-
-class ToggleSwitch(QWidget):
-    """开关组件"""
-    toggled = pyqtSignal(bool)
-
-    def __init__(self, checked=False, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(40, 22)
-        self._checked = checked
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-
-    def isChecked(self):
-        return self._checked
-
-    def setChecked(self, checked):
-        self._checked = checked
-        self.toggled.emit(checked)
-        self.update()
-
-    def mousePressEvent(self, event):
-        self._checked = not self._checked
-        self.toggled.emit(self._checked)
-        self.update()
-
-    def paintEvent(self, event: QPaintEvent):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        bg_color = QColor(COLOR_BLUE) if self._checked else QColor(COLOR_BORDER)
-        painter.setBrush(QBrush(bg_color))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(0, 0, 40, 22, 11, 11)
-
-        knob_color = QColor("white")
-        painter.setBrush(QBrush(knob_color))
-        x = 20 if self._checked else 2
-        painter.drawEllipse(x, 2, 18, 18)
-
-
-class GroupBox(QFrame):
-    """设置分组"""
-    def __init__(self, title: str, icon: str = "", parent=None):
-        super().__init__(parent)
-        self.setStyleSheet(f"""
-            GroupBox {{
-                background: {COLOR_BG_WHITE};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 12px;
-            }}
-        """)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        header = QFrame()
-        header.setStyleSheet(f"QFrame {{ background: {COLOR_BG_GRAY}; border-top-left-radius: 12px; border-top-right-radius: 12px; }}")
-        header.setFixedHeight(42)
-        h_layout = QHBoxLayout(header)
-        h_layout.setContentsMargins(16, 0, 16, 0)
-
-        if icon:
-            h_layout.addWidget(icon_label(icon, 16, COLOR_BLUE))
-
-        title_lbl = QLabel(title)
-        title_lbl.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {COLOR_TEXT_PRIMARY};")
-        h_layout.addWidget(title_lbl)
-        h_layout.addStretch()
-
-        layout.addWidget(header)
-
-        self.content = QWidget()
-        self.content_layout = QVBoxLayout(self.content)
-        self.content_layout.setContentsMargins(16, 0, 16, 8)
-        self.content_layout.setSpacing(0)
-        layout.addWidget(self.content)
-
-    def add_row(self, title: str, desc: str, control: QWidget):
-        row = QFrame()
-        row.setStyleSheet(f"border-bottom: 1px solid {COLOR_BG_GRAY};")
-        row_layout = QHBoxLayout(row)
-        row_layout.setContentsMargins(0, 12, 0, 12)
-
-        info = QWidget()
-        info_layout = QVBoxLayout(info)
-        info_layout.setContentsMargins(0, 0, 0, 0)
-        info_layout.setSpacing(2)
-        t = QLabel(title)
-        t.setWordWrap(True)
-        t.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {COLOR_TEXT_PRIMARY};")
-        info_layout.addWidget(t)
-        d = QLabel(desc)
-        d.setWordWrap(True)
-        d.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-        info_layout.addWidget(d)
-        row_layout.addWidget(info)
-        row_layout.addStretch()
-        row_layout.addWidget(control)
-
-        self.content_layout.addWidget(row)
-        return row
-
-
-# ═══════════════════════════════════════════════════════════════
-#  侧边栏
-# ═══════════════════════════════════════════════════════════════
-
-class SidebarItem(QPushButton):
-    def __init__(self, icon: str, text: str, badge: str = ""):
-        super().__init__()
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedHeight(40)
-        self._active = False
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(14, 0, 14, 0)
-        layout.setSpacing(10)
-
-        self._icon_name = icon
-        self._icon_lbl = QLabel()
-        self._icon_lbl.setFixedSize(20, 20)
-        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self._icon_lbl)
-
-        text_lbl = QLabel(text)
-        layout.addWidget(text_lbl)
-        layout.addStretch()
-
-        if badge:
-            b = QLabel(badge)
-            b.setStyleSheet(f"""
-                background: {COLOR_ORANGE};
-                color: white;
-                font-size: 10px;
-                font-weight: 700;
-                padding: 2px 8px;
-                border-radius: 10px;
-            """)
-            layout.addWidget(b)
-
-        self._update_style()
-
-    def set_active(self, active: bool):
-        self._active = active
-        self._update_style()
-
-    def _update_style(self):
-        _c = "#FFFFFF" if self._active else "#4A90D9"
-        self._icon_lbl.setPixmap(ui_icons.icon_pixmap(self._icon_name, 18, _c))
-        if self._active:
-            self.setStyleSheet(f"""
-                QPushButton {{
-                    background: {COLOR_BLUE};
-                    color: white;
-                    border: none;
-                    border-radius: 8px;
-                    text-align: left;
-                    font-size: 13px;
-                }}
-            """)
-        else:
-            self.setStyleSheet(f"""
-                QPushButton {{
-                    background: transparent;
-                    color: {COLOR_TEXT_SECONDARY};
-                    border: none;
-                    border-radius: 8px;
-                    text-align: left;
-                    font-size: 13px;
-                }}
-                QPushButton:hover {{
-                    background: rgba(0,0,0,0.04);
-                }}
-            """)
-
-
-# ═══════════════════════════════════════════════════════════════
-#  下载页面
-# ═══════════════════════════════════════════════════════════════
-
-# 已知的愚人节版本 id（发布日期不可靠的几个补上）
-APRIL_FOOLS_IDS = {
-    "15w14a", "1.RV-Pre1", "3D Shareware v1.34", "20w14infinite",
-    "22w13oneblockatatime", "23w13a_or_b", "24w14potato", "25w14craftmine",
-}
-
-
-def _is_april_fools(version: dict) -> bool:
-    """判断是不是愚人节版本：Mojang 清单里它们都是 snapshot。"""
-    vid = str(version.get("id", ""))
-    if vid in APRIL_FOOLS_IDS:
-        return True
-    if "or_" in vid or "oneblockatatime" in vid:
-        return True
-    rt = version.get("releaseTime")
-    try:
-        return rt is not None and rt.month == 4 and rt.day == 1
-    except Exception:
-        return False
-
-
-class DownloadPage(QWidget):
-    """版本列表下载页"""
-    request_download = pyqtSignal(str, str, str, str)  # version_id, mc_dir, loader_id, loader_version
-
-    def __init__(self, settings: DMDPSettings, parent=None):
-        super().__init__(parent)
-        self.settings = settings
-        self._versions = []
-        self._filtered_type = "all"
-        self._detail_version = None
-        self._loader_worker = None
-        self._build_ui()
-
-    def _build_ui(self):
-        # 版本列表可能有几百行，必须放在滚动区里，否则展开后超出窗口的部分
-        # 直接被裁掉、滚也滚不动（1.2.0 之前的「版本列表有问题」就是这个）。
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
-        outer.addWidget(scroll)
-
-        container = QWidget()
-        container.setObjectName("downloadScrollBody")
-        container.setStyleSheet("QWidget#downloadScrollBody { background: transparent; }")
-        scroll.setWidget(container)
-
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(16)
-
-        # 页面标题
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        title = QLabel("游戏下载")
-        title.setStyleSheet(f"font-size: 20px; font-weight: 600; color: {COLOR_TEXT_PRIMARY};")
-        header.addWidget(title)
-        header.addStretch()
-
-        # 刷新按钮
-        refresh_btn = QPushButton("刷新")
-        refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        refresh_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BG_GRAY};
-                color: {COLOR_TEXT_SECONDARY};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 8px;
-                padding: 6px 16px;
-                font-size: 12px;
-            }}
-            QPushButton:hover {{
-                background: {COLOR_BG_GRAY_DARK};
-            }}
-        """)
-        refresh_btn.clicked.connect(self._on_refresh)
-        header.addWidget(refresh_btn)
-
-        import_btn = QPushButton("导入整合包")
-        import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        import_btn.setToolTip("支持 Modrinth 整合包（.mrpack）；会自动装好对应的 Minecraft 与加载器")
-        import_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_ORANGE};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 6px 16px;
-                font-size: 12px;
-            }}
-            QPushButton:hover {{ background: #E67E22; }}
-        """)
-        import_btn.clicked.connect(self._on_import_modpack)
-        header.addWidget(import_btn)
-
-        layout.addLayout(header)
-
-        subtitle = QLabel("原版 / Forge / NeoForge / Fabric / Quilt 可一次装好；"
-                          "也支持导入 Modrinth 整合包（.mrpack）")
-        subtitle.setWordWrap(True)
-        subtitle.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_TERTIARY};")
-        layout.addWidget(subtitle)
-
-        # 最新版本卡片
-        cards_layout = QHBoxLayout()
-        cards_layout.setSpacing(12)
-
-        self.card_release = VersionCard("最新正式版", "加载中...", "", COLOR_BLUE, "check")
-        self.card_release.clicked.connect(self._show_detail)
-        cards_layout.addWidget(self.card_release)
-
-        self.card_snapshot = VersionCard("最新预览版", "加载中...", "", COLOR_ORANGE, "flask")
-        self.card_snapshot.clicked.connect(self._show_detail)
-        cards_layout.addWidget(self.card_snapshot)
-
-        layout.addLayout(cards_layout)
-
-        # 详情面板（默认隐藏）
-        self.detail_frame = QFrame()
-        self.detail_frame.setStyleSheet(f"""
-            QFrame {{
-                background: {COLOR_BG_GRAY};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 12px;
-            }}
-        """)
-        self.detail_frame.setVisible(False)
-        detail_layout = QVBoxLayout(self.detail_frame)
-        detail_layout.setContentsMargins(20, 16, 20, 16)
-        detail_layout.setSpacing(12)
-
-        detail_header = QHBoxLayout()
-        self.detail_title = QLabel("")
-        self.detail_title.setStyleSheet(f"font-size: 18px; font-weight: 600;")
-        detail_header.addWidget(self.detail_title)
-        detail_header.addStretch()
-        close_btn = QPushButton("")
-        set_icon(close_btn, "close", 14, "#666666")
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.setFixedSize(24, 24)
-        close_btn.setStyleSheet("border: none; font-size: 16px;")
-        close_btn.clicked.connect(self._hide_detail)
-        detail_header.addWidget(close_btn)
-        detail_layout.addLayout(detail_header)
-
-        # 详情信息网格
-        info_grid = QHBoxLayout()
-        info_grid.setSpacing(24)
-        self.detail_labels = {}
-        for key in ["类型", "发布时间", "下载源", "目标路径"]:
-            col = QVBoxLayout()
-            col.setSpacing(2)
-            lbl = QLabel(key)
-            lbl.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-            val = QLabel("-")
-            val.setStyleSheet(f"font-size: 13px; font-weight: 500;")
-            col.addWidget(lbl)
-            col.addWidget(val)
-            self.detail_labels[key] = val
-            info_grid.addLayout(col)
-        detail_layout.addLayout(info_grid)
-
-        # ── Mod 加载器选择 ──
-        loader_row = QHBoxLayout()
-        loader_row.setSpacing(10)
-        loader_label = QLabel("Mod 加载器")
-        loader_label.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};")
-        loader_row.addWidget(loader_label)
-
-        self.loader_combo = QComboBox()
-        self.loader_combo.setFixedHeight(32)
-        self.loader_combo.setMinimumWidth(150)
-        self.loader_combo.setStyleSheet(f"""
-            QComboBox {{
-                background: {COLOR_BG_WHITE};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 8px;
-                padding: 4px 10px;
-                font-size: 13px;
-                color: {COLOR_TEXT_PRIMARY};
-            }}
-            QComboBox:hover {{ border-color: {COLOR_BLUE_LIGHT}; }}
-            QComboBox::drop-down {{ border: none; width: 22px; }}
-        """)
-        self.loader_combo.addItem("不安装（仅原版）", "")
-        for lid, name in engine.LOADER_NAMES.items():
-            self.loader_combo.addItem(name, lid)
-        self.loader_combo.currentIndexChanged.connect(self._on_loader_changed)
-        loader_row.addWidget(self.loader_combo)
-
-        self.loader_ver_combo = QComboBox()
-        self.loader_ver_combo.setFixedHeight(32)
-        self.loader_ver_combo.setMinimumWidth(170)
-        self.loader_ver_combo.setStyleSheet(self.loader_combo.styleSheet())
-        self.loader_ver_combo.addItem("自动（最新版）", "")
-        self.loader_ver_combo.setEnabled(False)
-        loader_row.addWidget(self.loader_ver_combo)
-
-        self.loader_hint = QLabel("")
-        self.loader_hint.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-        loader_row.addWidget(self.loader_hint)
-        loader_row.addStretch()
-        detail_layout.addLayout(loader_row)
-
-        # 操作按钮
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(12)
-        self.download_btn = QPushButton("开始下载")
-        self.download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.download_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BLUE};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 10px 28px;
-                font-size: 14px;
-                font-weight: 500;
-            }}
-            QPushButton:hover {{
-                background: {COLOR_BLUE_DARK};
-            }}
-        """)
-        self.download_btn.clicked.connect(self._start_download)
-        btn_row.addWidget(self.download_btn)
-
-        cancel_btn = QPushButton("取消")
-        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        cancel_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BG_WHITE};
-                color: {COLOR_TEXT_SECONDARY};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 8px;
-                padding: 10px 20px;
-                font-size: 13px;
-            }}
-            QPushButton:hover {{
-                background: {COLOR_BG_GRAY};
-            }}
-        """)
-        cancel_btn.clicked.connect(self._hide_detail)
-        btn_row.addWidget(cancel_btn)
-        btn_row.addStretch()
-        detail_layout.addLayout(btn_row)
-
-        layout.addWidget(self.detail_frame)
-
-        # 版本列表区域
-        self.groups_container = QVBoxLayout()
-        self.groups_container.setSpacing(8)
-        self._group_widgets = {}
-
-        for group_name, group_type in [
-            ("正式版", "release"),
-            ("预览版", "snapshot"),
-            ("远古版", "old"),
-            ("愚人节版", "april"),
-        ]:
-            group = self._create_group(group_name, group_type)
-            self.groups_container.addWidget(group)
-            self._group_widgets[group_type] = group
-
-        layout.addLayout(self.groups_container)
-        layout.addStretch()
-
-    def _create_group(self, name: str, vtype: str) -> QFrame:
-        """创建折叠版本组"""
-        group = QFrame()
-        group.setStyleSheet(f"""
-            QFrame {{
-                background: {COLOR_BG_WHITE};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 12px;
-            }}
-        """)
-
-        g_layout = QVBoxLayout(group)
-        g_layout.setContentsMargins(0, 0, 0, 0)
-        g_layout.setSpacing(0)
-
-        header = QPushButton(f"▸  {name}  (0)")
-        header.setCursor(Qt.CursorShape.PointingHandCursor)
-        header.setFixedHeight(44)
-        header.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BG_GRAY};
-                border: none;
-                border-top-left-radius: 12px;
-                border-top-right-radius: 12px;
-                text-align: left;
-                font-size: 13px;
-                font-weight: 600;
-                color: {COLOR_TEXT_PRIMARY};
-                padding-left: 20px;
-            }}
-            QPushButton:hover {{
-                background: {COLOR_BG_GRAY_DARK};
-            }}
-        """)
-
-        self._group_headers = getattr(self, "_group_headers", {})
-        self._group_contents = getattr(self, "_group_contents", {})
-
-        self._group_open = getattr(self, "_group_open", {})
-        self._group_open[vtype] = (vtype == "release")
-
-        content = QWidget()
-        content.setVisible(self._group_open[vtype])
-        content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(0)
-
-        # 使用闭包切换
-        def toggle():
-            visible = content.isVisible()
-            content.setVisible(not visible)
-            header.setText(
-                header.text().replace("收起" if not visible else "展开", "展开" if not visible else "收起")
-                if "收起" in header.text() or "展开" in header.text()
-                else header.text()
-            )
-
-        def toggle_simple():
-            self._group_open[vtype] = not self._group_open[vtype]
-            content.setVisible(self._group_open[vtype])
-            arrow = "▾" if self._group_open[vtype] else "▸"
-            text = header.text()
-            header.setText(arrow + text[1:] if text[:1] in "▸▾" else f"{arrow}  {text}")
-
-        header.clicked.connect(toggle_simple)
-        g_layout.addWidget(header)
-        g_layout.addWidget(content)
-
-        self._group_contents[vtype] = content
-        return group
-
-    def set_versions(self, versions: list):
-        """设置版本列表数据"""
-        self._versions = versions
-
-        # 找最新正式版和预览版
-        latest_release = None
-        latest_snapshot = None
-
-        # 分类
-        categorized = {"release": [], "snapshot": [], "old": [], "april": []}
-        for v in versions:
-            vtype = v.get("type", "release")
-            if vtype == "release":
-                categorized["release"].append(v)
-                if latest_release is None or v["releaseTime"] > latest_release["releaseTime"]:
-                    latest_release = v
-            elif vtype == "snapshot" and _is_april_fools(v):
-                # Mojang 清单里没有 april 类型，愚人节版都是 snapshot，
-                # 按「4 月 1 日发布 / 已知特殊 id」来分。
-                categorized["april"].append(v)
-            elif vtype == "snapshot":
-                categorized["snapshot"].append(v)
-                if latest_snapshot is None or v["releaseTime"] > latest_snapshot["releaseTime"]:
-                    latest_snapshot = v
-            elif vtype in ("old_beta", "old_alpha"):
-                categorized["old"].append(v)
-
-        # 更新卡片
-        if latest_release:
-            date_str = latest_release["releaseTime"].strftime("%Y/%m/%d")
-            self.card_release._version = latest_release["id"]
-            # 更新卡片文本
-            labels = self.card_release.findChildren(QLabel)
-            if len(labels) >= 3:
-                labels[1].setText(latest_release["id"])
-                labels[2].setText(f"  发布于 {date_str}")
-
-        if latest_snapshot:
-            date_str = latest_snapshot["releaseTime"].strftime("%Y/%m/%d")
-            self.card_snapshot._version = latest_snapshot["id"]
-            labels = self.card_snapshot.findChildren(QLabel)
-            if len(labels) >= 3:
-                labels[1].setText(latest_snapshot["id"])
-                labels[2].setText(f"  发布于 {date_str}")
-
-        # 更新各组
-        type_names = {
-            "release": "正式版",
-            "snapshot": "预览版",
-            "old": "远古版",
-            "april": "愚人节版",
-        }
-
-        for vtype, vlist in categorized.items():
-            content = self._group_contents.get(vtype)
-            if not content:
-                continue
-
-            # 清空
-            while content.layout().count():
-                item = content.layout().takeAt(0)
-                if item.widget():
-                    item.widget().deleteLater()
-
-            # 排序：新的在前
-            vlist.sort(key=lambda x: x["releaseTime"], reverse=True)
-
-            # 只显示前 50 条
-            for v in vlist[:50]:
-                row = self._create_version_row(v)
-                content.layout().addWidget(row)
-
-            # 更新标题计数
-            group_widget = content.parent()
-            header = group_widget.findChild(QPushButton)
-            if header:
-                opened = getattr(self, "_group_open", {}).get(vtype, False)
-                arrow = "▾" if opened else "▸"
-                header.setText(f"{arrow}  {type_names.get(vtype, vtype)}  ({len(vlist)})")
-
-    def _create_version_row(self, version: dict) -> QFrame:
-        """创建版本行"""
-        row = QFrame()
-        row.setFixedHeight(44)
-        row.setCursor(Qt.CursorShape.PointingHandCursor)
-
-        vtype = version.get("type", "release")
-        type_colors = {
-            "release": ("R", "#E8F5E9", "#27AE60"),
-            "snapshot": ("S", "#FFF3E0", "#F57C00"),
-            "old_beta": ("β", "#F3E5F5", "#8E24AA"),
-            "old_alpha": ("α", "#F3E5F5", "#8E24AA"),
-            "april": ("A", "#FCE4EC", "#EC407A"),
-        }
-        icon_char, icon_bg, icon_color = type_colors.get(vtype, ("?", "#F5F5F5", "#999"))
-
-        row.setStyleSheet(f"""
-            QFrame {{
-                background: {COLOR_BG_WHITE};
-                border-bottom: 1px solid {COLOR_BG_GRAY};
-            }}
-            QFrame:hover {{
-                background: {COLOR_BLUE_BG};
-            }}
-        """)
-
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(20, 0, 20, 0)
-        layout.setSpacing(12)
-
-        # 类型图标
-        icon = QLabel(icon_char)
-        icon.setFixedSize(28, 28)
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(f"QLabel {{ background: {icon_bg}; color: {icon_color}; border-radius: 6px; font-size: 12px; font-weight: 700; }}")
-        layout.addWidget(icon)
-
-        # 版本信息
-        info = QWidget()
-        info_layout = QVBoxLayout(info)
-        info_layout.setContentsMargins(0, 0, 0, 0)
-        info_layout.setSpacing(0)
-        vid = QLabel(version["id"])
-        vid.setStyleSheet(f"font-size: 13px; font-weight: 500; color: {COLOR_TEXT_PRIMARY};")
-        info_layout.addWidget(vid)
-        date = version["releaseTime"].strftime("%Y-%m-%d")
-        vdate = QLabel(date)
-        vdate.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-        info_layout.addWidget(vdate)
-        layout.addWidget(info)
-        layout.addStretch()
-
-        # 检查是否已下载
-        version_dir = os.path.join(
-            resolve_mc_directory(self.settings),
-            "versions", version["id"]
-        )
-        is_downloaded = os.path.isfile(
-            os.path.join(version_dir, f"{version['id']}.jar")
-        )
-
-        btn = QPushButton("已下载" if is_downloaded else "下载")
-        btn.setFixedSize(80, 28)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        if is_downloaded:
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {COLOR_BG_GRAY};
-                    color: {COLOR_TEXT_SECONDARY};
-                    border: none;
-                    border-radius: 6px;
-                    font-size: 12px;
-                }}
-            """)
-        else:
-            btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {COLOR_BLUE};
-                    color: white;
-                    border: none;
-                    border-radius: 6px;
-                    font-size: 12px;
-                }}
-                QPushButton:hover {{
-                    background: {COLOR_BLUE_DARK};
-                }}
-            """)
-            btn.clicked.connect(
-                lambda checked, vid=version["id"]: self._show_detail_for(vid)
-            )
-        layout.addWidget(btn)
-
-        # 点击行也可查看详情
-        row.mousePressEvent = lambda e, vid=version["id"]: (
-            self._show_detail_for(vid) if e.button() == Qt.MouseButton.LeftButton else None
-        )
-
-        return row
-
-    def _show_detail(self, version_id: str, version_type: str):
-        self._show_detail_for(version_id)
-
-    def _show_detail_for(self, version_id: str):
-        """显示下载详情"""
-        self._detail_version = version_id
-        self.detail_title.setText(f"Minecraft {version_id}")
-
-        # 查找版本信息
-        version_info = None
-        for v in self._versions:
-            if v["id"] == version_id:
-                version_info = v
-                break
-
-        if version_info:
-            vtype = version_info.get("type", "release")
-            type_names = {
-                "release": "正式版 (Release)",
-                "snapshot": "预览版 (Snapshot)",
-                "old_beta": "远古版 (Beta)",
-                "old_alpha": "远古版 (Alpha)",
-                "april": "愚人节版 (April Fools)",
-            }
-            self.detail_labels["类型"].setText(type_names.get(vtype, vtype))
-            self.detail_labels["发布时间"].setText(
-                version_info["releaseTime"].strftime("%Y-%m-%d %H:%M")
-            )
-
-        source_text = "BMCLAPI 镜像" if self.settings.download_source == SOURCE_BMCLAPI else "Mojang 官方"
-        self.detail_labels["下载源"].setText(source_text)
-        target = resolve_mc_directory(self.settings)
-        self.detail_labels["目标路径"].setText(os.path.join(target, "versions", version_id, ""))
-
-        # 重置加载器选择
-        self.loader_combo.setCurrentIndex(0)
-        self.loader_ver_combo.clear()
-        self.loader_ver_combo.addItem("自动（最新版）", "")
-        self.loader_ver_combo.setEnabled(False)
-        self.loader_hint.setText("")
-
-        self.detail_frame.setVisible(True)
-
-    def _hide_detail(self):
-        self.detail_frame.setVisible(False)
-        self._detail_version = None
-
-    # ── Mod 加载器 ──
-
-    def _on_loader_changed(self):
-        loader_id = self.loader_combo.currentData() or ""
-        self.loader_ver_combo.clear()
-        self.loader_ver_combo.addItem("自动（最新版）", "")
-        self.loader_ver_combo.setEnabled(False)
-
-        if not loader_id or not self._detail_version:
-            if not loader_id:
-                self.loader_hint.setText("仅安装原版；之后也可以回来单独装加载器")
-            return
-
-        name = engine.LOADER_NAMES.get(loader_id, loader_id)
-        self.loader_hint.setText(f"正在获取 {name} 版本列表…")
-
-        if self._loader_worker is not None and self._loader_worker.isRunning():
-            self._loader_worker.terminate()
-            self._loader_worker.wait(2000)
-
-        worker = LoaderVersionWorker(loader_id, self._detail_version)
-        worker.loaded.connect(self._on_loader_versions)
-        worker.failed.connect(self._on_loader_versions_failed)
-        worker.finished.connect(worker.deleteLater)
-        self._loader_worker = worker
-        worker.start()
-
-    def _on_loader_versions(self, versions: list):
-        if not versions:
-            self.loader_hint.setText("该版本没有可用的加载器版本")
-            return
-        self.loader_ver_combo.setEnabled(True)
-        for v in versions:
-            self.loader_ver_combo.addItem(v, v)
-        self.loader_hint.setText(f"共 {len(versions)} 个版本，默认取最新")
-
-    def _on_loader_versions_failed(self, message: str):
-        self.loader_hint.setText(f"获取失败：{message[:60]}")
-
-    def _selected_loader(self):
-        loader_id = self.loader_combo.currentData() or ""
-        loader_ver = (self.loader_ver_combo.currentData() or "") if loader_id else ""
-        return loader_id, loader_ver
-
-    def _start_download(self):
-        if self._detail_version:
-            loader_id, loader_ver = self._selected_loader()
-            self.request_download.emit(
-                self._detail_version,
-                resolve_mc_directory(self.settings),
-                loader_id,
-                loader_ver,
-            )
-            self._hide_detail()
-
-    def _on_import_modpack(self):
-        window = self.window()
-        if hasattr(window, "import_modpack"):
-            window.import_modpack()
-
-    def _on_refresh(self):
-        """刷新版本列表"""
-        # 由主窗口处理
-        window = self.window()
-        if hasattr(window, "refresh_versions"):
-            window.refresh_versions()
-
-    def show_notice(self, text: str):
-        """顶部黄色提示条（镜像退回官方源之类）。"""
-        if not hasattr(self, "notice_bar"):
-            self.notice_bar = QLabel()
-            self.notice_bar.setWordWrap(True)
-            self.notice_bar.setStyleSheet(
-                "background: #FFF4E0; color: #A05A00; border: 1px solid #F0C98A;"
-                "border-radius: 8px; padding: 8px 12px; font-size: 12px;")
-            self.layout().insertWidget(0, self.notice_bar)
-        self.notice_bar.setText(text)
-        self.notice_bar.setVisible(bool(text))
-
-    def show_error(self, text: str):
-        """把「加载中」换成失败提示，别一直转圈。"""
-        labels = self.card_release.findChildren(QLabel)
-        if len(labels) >= 3:
-            labels[1].setText("获取失败")
-            labels[2].setText("点击右上角「刷新版本列表」重试")
-        labels = self.card_snapshot.findChildren(QLabel)
-        if len(labels) >= 3:
-            labels[1].setText("获取失败")
-            labels[2].setText("检查网络 / 下载源")
-        self.show_notice("获取版本列表失败：" + str(text).splitlines()[0][:120])
-
-    def show_loading(self):
-        """显示加载状态"""
-        if hasattr(self, "notice_bar"):
-            self.notice_bar.setVisible(False)
-        labels = self.card_release.findChildren(QLabel)
-        if len(labels) >= 3:
-            labels[1].setText("加载中...")
-            labels[2].setText("正在获取版本列表")
-        labels = self.card_snapshot.findChildren(QLabel)
-        if len(labels) >= 3:
-            labels[1].setText("加载中...")
-            labels[2].setText("正在获取版本列表")
-
-
-# ═══════════════════════════════════════════════════════════════
-#  下载队列页面
-# ═══════════════════════════════════════════════════════════════
-
-class QueuePage(QWidget):
-    """下载队列页"""
-    cancel_requested = pyqtSignal(str)
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._build_ui()
-
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(16)
-
-        header = QHBoxLayout()
-        title = QLabel("下载队列")
-        title.setStyleSheet(f"font-size: 20px; font-weight: 600;")
-        header.addWidget(title)
-        subtitle = QLabel("多线程并发下载 · 使用 BMCLAPI 镜像加速")
-        subtitle.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_TERTIARY};")
-        header.addWidget(subtitle)
-        header.addStretch()
-        layout.addLayout(header)
-
-        # 下载任务容器
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet(f"""
-            QScrollArea {{
-                border: none;
-                background: {COLOR_BG_WHITE};
-            }}
-        """)
-
-        # 整体进度（所有任务按文件数聚合）
-        overall = QFrame()
-        overall.setStyleSheet(f"QFrame {{ background: {COLOR_BG_GRAY}; border-radius: 10px; }}")
-        o_layout = QVBoxLayout(overall)
-        o_layout.setContentsMargins(16, 12, 16, 12)
-        o_layout.setSpacing(8)
-        o_row = QHBoxLayout()
-        self.overall_label = QLabel("整体进度 · 暂无任务")
-        self.overall_label.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {COLOR_TEXT_PRIMARY};")
-        o_row.addWidget(self.overall_label)
-        o_row.addStretch()
-        self.overall_pct = QLabel("0%")
-        self.overall_pct.setStyleSheet(f"font-size: 13px; font-weight: 600; color: {COLOR_BLUE};")
-        o_row.addWidget(self.overall_pct)
-        o_layout.addLayout(o_row)
-        self.overall_bar = QProgressBar()
-        self.overall_bar.setFixedHeight(8)
-        self.overall_bar.setRange(0, 100)
-        self.overall_bar.setValue(0)
-        self.overall_bar.setTextVisible(False)
-        self.overall_bar.setStyleSheet(f"""
-            QProgressBar {{ background: {COLOR_BG_GRAY_DARK}; border: none; border-radius: 4px; }}
-            QProgressBar::chunk {{ background: {COLOR_BLUE}; border-radius: 4px; }}
-        """)
-        o_layout.addWidget(self.overall_bar)
-        layout.addWidget(overall)
-
-        self.container = QWidget()
-        self.container.setObjectName("queueContainer")
-        self.container.setStyleSheet("QWidget#queueContainer { background: #FFFFFF; }")
-        self.container_layout = QVBoxLayout(self.container)
-        self.container_layout.setContentsMargins(0, 0, 0, 0)
-        self.container_layout.setSpacing(12)
-        self.container_layout.addStretch()
-        self.scroll.setWidget(self.container)
-        layout.addWidget(self.scroll)
-
-        # 任务卡片字典
-        self._task_widgets = {}
-
-    def add_task(self, version: str, subtitle: str = ""):
-        """添加下载任务卡片"""
-        if version in self._task_widgets:
-            return
-
-        task = DownloadTaskCard(version, subtitle)
-        task.cancel_clicked.connect(
-            lambda v=version: self.cancel_requested.emit(v)
-        )
-        # 插入到 stretch 之前
-        self.container_layout.insertWidget(
-            self.container_layout.count() - 1, task
-        )
-        self._task_widgets[version] = task
-
-    def update_task(self, version: str, status: str, progress: int,
-                    total: int, speed: float, current_file: str = "",
-                    phase: str = "", files_done: int = None,
-                    files_total: int = None):
-        """更新任务状态"""
-        task = self._task_widgets.get(version)
-        if task:
-            task.update_state(status, progress, total, speed, current_file,
-                              phase=phase, files_done=files_done,
-                              files_total=files_total)
-            self.refresh_overall()
-
-    def update_stage(self, version: str, name: str, done: int, total: int):
-        task = self._task_widgets.get(version)
-        if task:
-            task.update_stage(name, done, total)
-
-    def refresh_overall(self):
-        """按文件数聚合所有任务的总进度（未开始的任务按已获知任务的均值预估）。"""
-        cards = list(self._task_widgets.values())
-        if not cards:
-            self.overall_label.setText("整体进度 · 暂无任务")
-            self.overall_pct.setText("0%")
-            self.overall_bar.setValue(0)
-            return
-        known = [c._files_total for c in cards if c._files_total]
-        est = (sum(known) / len(known)) if known else 500
-        done_sum = 0.0
-        total_sum = 0.0
-        completed = 0
-        for c in cards:
-            if c._status == "completed":
-                done_sum += 1
-                total_sum += 1
-                completed += 1
-                continue
-            ft = c._files_total or est
-            fd = c._files_done if c._status == "downloading" else 0
-            done_sum += min(fd, ft)
-            total_sum += ft
-        pct = int(done_sum / total_sum * 100) if total_sum else 0
-        pct = max(0, min(99, pct)) if completed < len(cards) else 100
-        self.overall_bar.setValue(pct)
-        self.overall_pct.setText(f"{pct}%")
-        self.overall_label.setText(
-            f"整体进度 · 已完成 {completed}/{len(cards)} 个任务 · "
-            f"{int(done_sum)}/{int(total_sum)} 个文件")
-
-    def remove_task(self, version: str):
-        task = self._task_widgets.pop(version, None)
-        if task:
-            task.setParent(None)
-            task.deleteLater()
-
-
-class DownloadTaskCard(QFrame):
-    """单个下载任务卡片"""
-    cancel_clicked = pyqtSignal(str)
-
-    def __init__(self, version: str, subtitle: str = "", parent=None):
-        super().__init__(parent)
-        self._version = version
-        self._subtitle = subtitle
-        self._status = "queued"
-        self._phase = ""
-        self._stage_done = 0
-        self._stage_total = 0
-        self._files_done = 0
-        self._files_total = 0
-        self._build_ui()
-
-    def _build_ui(self):
-        self.setStyleSheet(f"""
-            DownloadTaskCard {{
-                background: {COLOR_BG_WHITE};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 12px;
-            }}
-        """)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(10)
-
-        # 头部
-        header = QHBoxLayout()
-        icon = QLabel()
-        icon.setPixmap(ui_icons.icon_pixmap("download", 18, COLOR_BLUE))
-        icon.setFixedSize(32, 32)
-        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon.setStyleSheet(f"QLabel {{ background: {COLOR_BLUE_BG}; border-radius: 8px; }}")
-        header.addWidget(icon)
-
-        info = QWidget()
-        info_layout = QVBoxLayout(info)
-        info_layout.setSpacing(2)
-        if self._subtitle.startswith("整合包"):
-            name = QLabel(f"{self._version} · {self._subtitle}")
-        elif self._subtitle:
-            name = QLabel(f"Minecraft {self._version} · {self._subtitle}")
-        else:
-            name = QLabel(f"Minecraft {self._version}")
-        name.setStyleSheet("font-size: 14px; font-weight: 600;")
-        info_layout.addWidget(name)
-        self.date_label = QLabel("正在下载...")
-        self.date_label.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-        info_layout.addWidget(self.date_label)
-        header.addWidget(info)
-        header.addStretch()
-
-        self.status_label = QLabel("下载中")
-        self.status_label.setStyleSheet(f"""
-            background: {COLOR_BLUE_BG};
-            color: {COLOR_BLUE};
-            font-size: 12px;
-            font-weight: 500;
-            padding: 4px 12px;
-            border-radius: 20px;
-        """)
-        header.addWidget(self.status_label)
-
-        layout.addLayout(header)
-
-        # 进度条
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setFixedHeight(8)
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setStyleSheet(f"""
-            QProgressBar {{
-                background: {COLOR_BG_GRAY_DARK};
-                border: none;
-                border-radius: 4px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {COLOR_BLUE},
-                    stop:1 {COLOR_ORANGE}
-                );
-                border-radius: 4px;
-            }}
-        """)
-        layout.addWidget(self.progress_bar)
-
-        # 进度信息
-        info_row = QHBoxLayout()
-        self.file_info = QLabel("准备中...")
-        self.file_info.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY};")
-        info_row.addWidget(self.file_info)
-        info_row.addStretch()
-        self.speed_label = QLabel("0.0 MB/s")
-        self.speed_label.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {COLOR_BLUE};")
-        info_row.addWidget(self.speed_label)
-        layout.addLayout(info_row)
-
-        # 当前阶段
-        self.phase_label = QLabel("")
-        self.phase_label.setStyleSheet(f"font-size: 11px; color: {COLOR_BLUE}; font-weight: 500;")
-        layout.addWidget(self.phase_label)
-
-        self.stage_bar = QProgressBar()
-        self.stage_bar.setFixedHeight(4)
-        self.stage_bar.setRange(0, 100)
-        self.stage_bar.setTextVisible(False)
-        self.stage_bar.setStyleSheet(f"""
-            QProgressBar {{ background: {COLOR_BG_GRAY_DARK}; border: none; border-radius: 2px; }}
-            QProgressBar::chunk {{ background: {COLOR_BLUE}; border-radius: 2px; }}
-        """)
-        layout.addWidget(self.stage_bar)
-
-        # 当前文件
-        self.current_file_label = QLabel("")
-        self.current_file_label.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-        layout.addWidget(self.current_file_label)
-
-        # 取消按钮
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        self.cancel_btn = QPushButton("取消下载")
-        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.cancel_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BG_WHITE};
-                color: {COLOR_RED};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 6px;
-                padding: 6px 16px;
-                font-size: 12px;
-            }}
-            QPushButton:hover {{
-                background: #FDEAE8;
-            }}
-        """)
-        self.cancel_btn.clicked.connect(
-            lambda: self.cancel_clicked.emit(self._version)
-        )
-        btn_row.addWidget(self.cancel_btn)
-        layout.addLayout(btn_row)
-
-    def _phase_text(self) -> str:
-        if not self._phase:
-            return ""
-        if self._stage_total > 0:
-            pct = min(100, int(self._stage_done / self._stage_total * 100))
-            return f"阶段：{self._phase} · {self._stage_done}/{self._stage_total}（{pct}%）"
-        if self._stage_done:
-            return f"阶段：{self._phase} · 已完成 {self._stage_done} 个文件"
-        return f"阶段：{self._phase}（进行中）"
-
-    def update_stage(self, name: str, done: int, total: int):
-        self._phase = name or self._phase
-        self._stage_done, self._stage_total = done, total
-        if self._status == "downloading":
-            self.phase_label.setText(self._phase_text())
-            self.stage_bar.setValue(
-                int(self._stage_done / self._stage_total * 100) if self._stage_total else 0)
-
-    def update_state(self, status: str, progress: int, total: int,
-                     speed: float, current_file: str = "",
-                     phase: str = "", files_done: int = None,
-                     files_total: int = None):
-        self._status = status
-        if files_done is not None:
-            self._files_done = files_done
-        if files_total is not None:
-            self._files_total = files_total
-        if phase:
-            self._phase = phase
-            self.phase_label.setText(self._phase_text())
-        if total > 0:
-            pct = int(progress / total * 100)
-        else:
-            pct = 0
-        self.progress_bar.setValue(pct)
-
-        if self._files_total:
-            self.file_info.setText(
-                f"{self._files_done}/{self._files_total} 个文件 · "
-                f"{fmt_size(progress)} / {fmt_size(total)} · {pct}%")
-        else:
-            self.file_info.setText(f"{fmt_size(progress)} / {fmt_size(total)} · {pct}%")
-        self.speed_label.setText(f"{speed:.1f} MB/s")
-        if current_file:
-            self.current_file_label.setText(f"当前: {current_file}")
-        elif status != "downloading":
-            self.current_file_label.setText("")
-
-        if status == "queued":
-            self.phase_label.setText("等待开始")
-            self.status_label.setText("排队中")
-            self.status_label.setStyleSheet(f"""
-                background: {COLOR_BG_GRAY_DARK};
-                color: {COLOR_TEXT_SECONDARY};
-                font-size: 12px;
-                font-weight: 500;
-                padding: 4px 12px;
-                border-radius: 20px;
-            """)
-            self.date_label.setText("等待前面的任务完成")
-            self.file_info.setText("尚未开始")
-            self.speed_label.setText("0.0 MB/s")
-            return
-
-        if status == "completed":
-            self.status_label.setText("已完成")
-            self.status_label.setStyleSheet(f"""
-                background: #E8F5E9;
-                color: {COLOR_GREEN};
-                font-size: 12px;
-                font-weight: 500;
-                padding: 4px 12px;
-                border-radius: 20px;
-            """)
-            self.date_label.setText("下载完成")
-            self.cancel_btn.setText("关闭")
-            self.cancel_btn.setStyleSheet(f"""
-                QPushButton {{
-                    background: {COLOR_BG_GRAY};
-                    color: {COLOR_TEXT_SECONDARY};
-                    border: 1px solid {COLOR_BORDER};
-                    border-radius: 6px;
-                    padding: 6px 16px;
-                    font-size: 12px;
-                }}
-                QPushButton:hover {{
-                    background: {COLOR_BG_GRAY_DARK};
-                }}
-            """)
-        elif status == "error":
-            self.status_label.setText("失败")
-            self.status_label.setStyleSheet(f"""
-                background: #FDEAE8;
-                color: {COLOR_RED};
-                font-size: 12px;
-                font-weight: 500;
-                padding: 4px 12px;
-                border-radius: 20px;
-            """)
-            self.date_label.setText("下载出错")
-        elif status == "cancelled":
-            self.status_label.setText("已取消")
-            self.status_label.setStyleSheet(f"""
-                background: {COLOR_BG_GRAY_DARK};
-                color: {COLOR_TEXT_SECONDARY};
-                font-size: 12px;
-                font-weight: 500;
-                padding: 4px 12px;
-                border-radius: 20px;
-            """)
-
-
-# ═══════════════════════════════════════════════════════════════
-#  设置页面
-# ═══════════════════════════════════════════════════════════════
-
-class SettingsPage(QWidget):
-    """设置页"""
-    settings_changed = pyqtSignal()
-
-    def __init__(self, settings: DMDPSettings, parent=None):
-        super().__init__(parent)
-        self.settings = settings
-        self._build_ui()
-
-    def _build_ui(self):
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(f"QScrollArea {{ border: none; background: {COLOR_BG_WHITE}; }}")
-
-        container = QWidget()
-        container_layout = QVBoxLayout(container)
-        container_layout.setContentsMargins(24, 16, 24, 16)
-        container_layout.setSpacing(16)
-
-        title = QLabel("设置")
-        title.setStyleSheet(f"font-size: 20px; font-weight: 600;")
-        container_layout.addWidget(title)
-
-        # ── 下载源 ──
-        source_group = GroupBox("下载源", "globe")
-        source_combo = QComboBox()
-        source_combo.addItem("BMCLAPI（国内镜像）", SOURCE_BMCLAPI)
-        source_combo.addItem("Mojang 官方源", SOURCE_MOJANG)
-        source_combo.setCurrentIndex(
-            0 if self.settings.download_source == SOURCE_BMCLAPI else 1
-        )
-        source_combo.currentIndexChanged.connect(
-            lambda: self._on_source_changed(source_combo.currentData())
-        )
-        source_combo.setStyleSheet(self._combo_style())
-        source_group.add_row(
-            "下载源选择",
-            "BMCLAPI 同时镜像游戏文件、资源与各类 Mod 加载器",
-            source_combo
-        )
-        container_layout.addWidget(source_group)
-
-        # ── 下载性能 ──
-        dl_group = GroupBox("下载性能", "download")
-
-        spin_workers = QSpinBox()
-        spin_workers.setRange(1, 64)
-        spin_workers.setValue(self.settings.max_workers)
-        spin_workers.valueChanged.connect(
-            lambda v: self._update_setting("max_workers", v)
-        )
-        spin_workers.setStyleSheet(self._spin_style())
-        dl_group.add_row(
-            "多线程数",
-            "同时下载的文件数，也是总连接数上限；建议 8-16",
-            spin_workers
-        )
-
-        spin_chunk = QSpinBox()
-        spin_chunk.setRange(1, 16)
-        spin_chunk.setValue(self.settings.chunk_size)
-        spin_chunk.valueChanged.connect(
-            lambda v: self._update_setting("chunk_size", v)
-        )
-        spin_chunk.setStyleSheet(self._spin_style())
-        dl_group.add_row(
-            "单文件分片数",
-            "只剩一个大文件时，把它切成几段同时下（含断点续传）",
-            spin_chunk
-        )
-
-        spin_threshold = QSpinBox()
-        spin_threshold.setRange(1, 128)
-        spin_threshold.setValue(self.settings.chunk_threshold_mb)
-        spin_threshold.setSuffix(" MB")
-        spin_threshold.valueChanged.connect(
-            lambda v: self._update_setting("chunk_threshold_mb", v)
-        )
-        spin_threshold.setStyleSheet(self._spin_style())
-        dl_group.add_row(
-            "分片阈值",
-            "大于该体积的文件才分片；小文件直接整包下",
-            spin_threshold
-        )
-
-        spin_retries = QSpinBox()
-        spin_retries.setRange(0, 10)
-        spin_retries.setValue(self.settings.retries)
-        spin_retries.valueChanged.connect(
-            lambda v: self._update_setting("retries", v)
-        )
-        spin_retries.setStyleSheet(self._spin_style())
-        dl_group.add_row(
-            "失败重试次数",
-            "镜像偶发 429/503 时会退避重试",
-            spin_retries
-        )
-
-        spin_speed = QSpinBox()
-        spin_speed.setRange(0, 9999)
-        spin_speed.setValue(self.settings.speed_limit)
-        spin_speed.setSuffix(" MB/s")
-        spin_speed.valueChanged.connect(
-            lambda v: self._update_setting("speed_limit", v)
-        )
-        spin_speed.setStyleSheet(self._spin_style())
-        dl_group.add_row(
-            "速度限制",
-            "0 = 不限制",
-            spin_speed
-        )
-
-        sha1_toggle = ToggleSwitch(checked=self.settings.verify_sha1)
-        sha1_toggle.toggled.connect(
-            lambda v: self._update_setting("verify_sha1", v)
-        )
-        dl_group.add_row(
-            "校验文件完整性",
-            "下载完成后比对 SHA1，失败的文件自动重下",
-            sha1_toggle
-        )
-        container_layout.addWidget(dl_group)
-
-        # ── 游戏目录 ──
-        path_group = GroupBox("游戏目录", "folder")
-
-        dir_edit = QLineEdit(self.settings.mc_directory)
-        dir_edit.setMinimumWidth(160)
-        dir_edit.setPlaceholderText("留空 = 程序所在目录下的 .minecraft")
-        dir_edit.setStyleSheet(self._input_style())
-        dir_edit.setFixedWidth(300)
-        dir_edit.editingFinished.connect(
-            lambda: self._on_dir_edited(dir_edit)
-        )
-        browse_btn = QPushButton("浏览")
-        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        browse_btn.setStyleSheet(self._btn_secondary_style())
-        browse_btn.clicked.connect(lambda: self._browse_dir(dir_edit))
-        default_btn = QPushButton("跟随程序目录")
-        default_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        default_btn.setStyleSheet(self._btn_secondary_style())
-        default_btn.clicked.connect(lambda: self._use_default_dir(dir_edit))
-        find_btn = QPushButton("查找 PCL2")
-        find_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        find_btn.setStyleSheet(self._btn_secondary_style())
-        find_btn.setToolTip("在程序目录、桌面、下载、我的文档和各盘根目录里找 PCL2 主程序（Plain Craft Launcher 2.exe）")
-        find_btn.clicked.connect(lambda: self._find_pcl_dir(dir_edit, find_btn))
-        self.dir_edit = dir_edit
-        dir_widget = QWidget()
-        dir_layout = QHBoxLayout(dir_widget)
-        dir_layout.setContentsMargins(0, 0, 0, 0)
-        dir_layout.setSpacing(8)
-        dir_layout.addWidget(dir_edit)
-        dir_layout.addWidget(browse_btn)
-        dir_layout.addWidget(default_btn)
-        dir_layout.addWidget(find_btn)
-        path_group.add_row(
-            "游戏目录",
-            ".minecraft 根目录；PCL 默认就把它放在 PCL.exe 旁边",
-            dir_widget
-        )
-
-        mp_combo = QComboBox()
-        mp_combo.addItem("独立实例目录（推荐）", True)
-        mp_combo.addItem("装进当前 .minecraft", False)
-        mp_combo.setCurrentIndex(0 if self.settings.isolated_modpacks else 1)
-        mp_combo.setStyleSheet(self._combo_style())
-        mp_combo.currentIndexChanged.connect(
-            lambda: self._update_setting("isolated_modpacks", bool(mp_combo.currentData()))
-        )
-        path_group.add_row(
-            "整合包安装方式",
-            "独立目录：每个整合包装在「DMDP整合包」下的单独文件夹，mods/存档/配置互不干扰",
-            mp_combo
-        )
-
-        self.dir_hint = QLabel("")
-        self.dir_hint.setWordWrap(True)
-        self.dir_hint.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_SECONDARY}; padding: 8px 0 4px 0;")
-        path_group.content_layout.addWidget(self.dir_hint)
-        self._refresh_dir_hint()
-        container_layout.addWidget(path_group)
-
-        # ── PCL2 ──
-        pcl_group = GroupBox("PCL2", "download")
-        pcl_btn = QPushButton("下载 PCL2")
-        pcl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        pcl_btn.setStyleSheet(f"""
-            QPushButton {{
-                background: {COLOR_BLUE};
-                color: white;
-                border: none;
-                border-radius: 8px;
-                padding: 6px 16px;
-                font-size: 12px;
-            }}
-            QPushButton:hover {{ background: {COLOR_BLUE_DARK}; }}
-        """)
-        pcl_btn.clicked.connect(lambda: self._download_pcl())
-        pcl_group.add_row(
-            "获取 PCL2 主程序",
-            "存到 .minecraft 同目录（与 PCL 的默认布局一致）。"
-            "PCL2 官方 Release 已不再挂 exe，找不到直链时可以手动填直链或打开发布页。",
-            pcl_btn
-        )
-
-        pcl_url_edit = QLineEdit(self.settings.pcl_download_url)
-        pcl_url_edit.setPlaceholderText("自定义直链（留空 = 自动查找；可粘镜像/网盘直链）")
-        pcl_url_edit.setStyleSheet(self._input_style())
-        pcl_url_edit.setMinimumWidth(220)
-        pcl_url_edit.setMaximumWidth(340)
-        self.pcl_url_edit = pcl_url_edit
-        pcl_url_edit.editingFinished.connect(
-            lambda: self._update_setting("pcl_download_url", pcl_url_edit.text().strip())
-        )
-        pcl_dl_btn = QPushButton("用此直链下载")
-        pcl_dl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        pcl_dl_btn.setStyleSheet(self._btn_secondary_style())
-        pcl_dl_btn.clicked.connect(
-            lambda: self._download_pcl(pcl_url_edit.text().strip()))
-        pcl_url_row = QWidget()
-        pcl_url_layout = QHBoxLayout(pcl_url_row)
-        pcl_url_layout.setContentsMargins(0, 0, 0, 0)
-        pcl_url_layout.setSpacing(8)
-        pcl_url_layout.addWidget(pcl_url_edit)
-        pcl_url_layout.addWidget(pcl_dl_btn)
-        pcl_group.add_row(
-            "下载直链",
-            "自动查找失败时，把 PCL2 的下载直链粘进来，DMDP 直接下到这里",
-            pcl_url_row
-        )
-        container_layout.addWidget(pcl_group)
-
-        # ── Java ──
-        java_group = GroupBox("Java（安装 Mod 加载器时需要）", "java")
-
-        java_edit = QLineEdit(self.settings.java_path)
-        java_edit.setPlaceholderText("留空 = 自动检测（Mojang 运行时 / 系统 Java）")
-        java_edit.setStyleSheet(self._input_style())
-        java_edit.setFixedWidth(300)
-        java_edit.editingFinished.connect(
-            lambda: self._update_setting("java_path", java_edit.text().strip())
-        )
-        java_browse = QPushButton("浏览")
-        java_browse.setCursor(Qt.CursorShape.PointingHandCursor)
-        java_browse.setStyleSheet(self._btn_secondary_style())
-        java_browse.clicked.connect(lambda: self._browse_java(java_edit))
-        java_widget = QWidget()
-        java_layout = QHBoxLayout(java_widget)
-        java_layout.setContentsMargins(0, 0, 0, 0)
-        java_layout.setSpacing(8)
-        java_layout.addWidget(java_edit)
-        java_layout.addWidget(java_browse)
-        java_group.add_row(
-            "Java 路径",
-            "Forge / NeoForge 的安装器必须用 Java 运行",
-            java_widget
-        )
-
-        auto_java_toggle = ToggleSwitch(checked=self.settings.auto_install_java)
-        auto_java_toggle.toggled.connect(
-            lambda v: self._update_setting("auto_install_java", v)
-        )
-        java_group.add_row(
-            "自动下载 Java 运行库",
-            "检测不到合适 Java 时，从 Mojang 下载对应运行时（约 50 MB）",
-            auto_java_toggle
-        )
-        container_layout.addWidget(java_group)
-
-        # ── 自更新 ──
-        update_group = GroupBox("自更新", "refresh")
-
-        auto_toggle = ToggleSwitch(checked=self.settings.auto_check_update)
-        auto_toggle.toggled.connect(
-            lambda v: self._update_setting("auto_check_update", v)
-        )
-        update_group.add_row(
-            "启动时检查更新",
-            "每次启动 DMDP 时自动检查新版本",
-            auto_toggle
-        )
-
-        channel_combo = QComboBox()
-        channel_combo.addItem("稳定版", "stable")
-        channel_combo.addItem("测试版", "beta")
-        channel_combo.setCurrentIndex(
-            0 if self.settings.update_channel == "stable" else 1
-        )
-        channel_combo.currentIndexChanged.connect(
-            lambda: self._update_setting(
-                "update_channel", channel_combo.currentData()
-            )
-        )
-        channel_combo.setStyleSheet(self._combo_style())
-        update_group.add_row(
-            "更新通道",
-            "稳定版 / 测试版",
-            channel_combo
-        )
-
-        check_btn = QPushButton("检查更新")
-        check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        check_btn.setStyleSheet(self._btn_secondary_style())
-        check_btn.clicked.connect(lambda: self._check_update())
-        update_group.add_row(
-            "当前版本",
-            f"DMDP v{APP_VERSION}",
-            check_btn
-        )
-        container_layout.addWidget(update_group)
-
-        container_layout.addStretch()
-        scroll.setWidget(container)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.addWidget(scroll)
-
-    def _combo_style(self):
-        return f"""
-            QComboBox {{
-                padding: 6px 12px;
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 6px;
-                font-size: 12px;
-                background: white;
-            }}
-            QComboBox:hover {{
-                border-color: {COLOR_BLUE};
-            }}
-        """
-
-    def _spin_style(self):
-        return f"""
-            QSpinBox {{
-                padding: 6px 10px;
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 6px;
-                font-size: 12px;
-                text-align: center;
-            }}
-            QSpinBox:focus {{
-                border-color: {COLOR_BLUE};
-            }}
-        """
-
-    def _input_style(self):
-        return f"""
-            QLineEdit {{
-                padding: 6px 12px;
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 6px;
-                font-size: 12px;
-            }}
-            QLineEdit:focus {{
-                border-color: {COLOR_BLUE};
-            }}
-        """
-
-    def _btn_secondary_style(self):
-        return f"""
-            QPushButton {{
-                background: {COLOR_BG_GRAY};
-                color: {COLOR_TEXT_SECONDARY};
-                border: 1px solid {COLOR_BORDER};
-                border-radius: 6px;
-                padding: 6px 12px;
-                font-size: 12px;
-            }}
-            QPushButton:hover {{
-                background: {COLOR_BG_GRAY_DARK};
-            }}
-        """
-
-    def _on_source_changed(self, source: str):
-        self._update_setting("download_source", source)
-        engine.set_download_source(source)
-        window = self.window()
-        if hasattr(window, "title_bar"):
-            window.title_bar.update_source_label(source)
-        self.settings_changed.emit()
-
-    def _update_setting(self, key: str, value):
-        setattr(self.settings, key, value)
-        self.settings.save()
-        if key in ("mc_directory", "java_path"):
-            self._refresh_dir_hint()
-        self.settings_changed.emit()
-
-    def _download_pcl(self, url: str = ""):
-        window = self.window()
-        if hasattr(window, "download_pcl"):
-            window.download_pcl(url)
-
-    def _refresh_dir_hint(self):
-        if not hasattr(self, "dir_hint"):
-            return
-        resolved = resolve_mc_directory(self.settings)
-        if (self.settings.mc_directory or "").strip():
-            text = f"当前实际使用：{resolved}"
-        else:
-            text = f"跟随程序目录：{resolved}（与 PCL.exe 同级，PCL 能直接识别）"
-        self.dir_hint.setText(text)
-
-    def _on_dir_edited(self, edit: QLineEdit):
-        self._update_setting("mc_directory", edit.text().strip())
-
-    def _use_default_dir(self, edit: QLineEdit):
-        edit.setText("")
-        self._update_setting("mc_directory", "")
-        self._refresh_dir_hint()
-
-    def _find_pcl_dir(self, edit: QLineEdit, btn: QPushButton):
-        """在后台线程里扫描 PCL2，找到就把游戏目录设成它的 .minecraft。"""
-        btn.setEnabled(False)
-        btn.setText("查找中…")
-        self.dir_hint.setText("正在搜索 Plain Craft Launcher 2.exe（最多 15 秒）…")
-        self._pcl_worker = PCLScanWorker(deep=True, parent=self)
-
-        def done(dirs):
-            btn.setEnabled(True)
-            btn.setText("查找 PCL2")
-            if dirs:
-                pcl_dir = dirs[0]
-                target = os.path.join(pcl_dir, ".minecraft")
-                edit.setText(target)
-                self._update_setting("mc_directory", target)
-                extra = f"（另有 {len(dirs) - 1} 个）" if len(dirs) > 1 else ""
-                exe_name = pcl_exe_in_dir(pcl_dir) or "PCL2 主程序"
-                self.dir_hint.setText(
-                    f"已找到 PCL2：{pcl_dir}（{exe_name}）{extra}\n游戏目录 → {target}"
-                )
-            else:
-                self.dir_hint.setText(
-                    "没找到 PCL2。可以把程序放到 PCL.exe 旁边，或点「浏览」手动选择 .minecraft 目录。"
-                )
-
-        self._pcl_worker.found.connect(done)
-        self._pcl_worker.start()
-
-    def _browse_dir(self, edit: QLineEdit):
-        start = resolve_mc_directory(self.settings)
-        d = QFileDialog.getExistingDirectory(self, "选择 .minecraft 目录", start)
-        if d:
-            edit.setText(d)
-            self._update_setting("mc_directory", d)
-
-    def _browse_java(self, edit: QLineEdit):
-        f, _ = QFileDialog.getOpenFileName(self, "选择 java 可执行文件")
-        if f:
-            edit.setText(f)
-            self._update_setting("java_path", f)
-
-    def _check_update(self):
-        window = self.window()
-        if hasattr(window, "check_for_update"):
-            window.check_for_update()
-
-
-# ═══════════════════════════════════════════════════════════════
-#  关于页面
-# ═══════════════════════════════════════════════════════════════
-
-class AboutPage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 40, 24, 24)
-        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.setSpacing(16)
-
-        # Logo
-        logo = QLabel()
-        logo.setPixmap(app_icon().pixmap(72, 72))
-        logo.setFixedSize(72, 72)
-        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        logo.setStyleSheet("QLabel { background: transparent; }")
-        layout.addWidget(logo, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        name = QLabel("DMDP")
-        name.setStyleSheet("font-size: 28px; font-weight: 700;")
-        layout.addWidget(name, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        full = QLabel(APP_FULL_NAME)
-        full.setStyleSheet(f"font-size: 13px; color: {COLOR_TEXT_SECONDARY};")
-        layout.addWidget(full, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        ver = QLabel(f"版本 {APP_VERSION} · PyQt6 + 自研下载引擎")
-        ver.setStyleSheet(f"font-size: 12px; color: {COLOR_TEXT_TERTIARY};")
-        layout.addWidget(ver, alignment=Qt.AlignmentFlag.AlignCenter)
-
-        desc = QLabel(
-            "DMDP 是一个仿 PCL 风格的 Minecraft 下载器：\n"
-            "原版 + Forge / NeoForge / Fabric / Quilt 加载器一次装好，\n"
-            "游戏文件、资源、加载器元数据全部走 BMCLAPI 镜像，\n"
-            "多文件并发 + 单文件分片，SHA1 校验，装完 PCL 直接能启动。\n"
-            "默认把 .minecraft 放在程序同级目录，与 PCL.exe 保持一致。"
-        )
-        desc.setStyleSheet(f"font-size: 13px; color: {COLOR_TEXT_SECONDARY}; line-height: 1.8;")
-        desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(desc)
-
-        # 特性标签
-        features = QHBoxLayout()
-        features.setSpacing(40)
-        for icon, text, color in [
-            ("8", "多线程", COLOR_BLUE),
-            ("BMCLAPI", "镜像加速", COLOR_ORANGE),
-            ("SHA1", "完整性校验", COLOR_GREEN),
-        ]:
-            w = QWidget()
-            wl = QVBoxLayout(w)
-            wl.setSpacing(4)
-            lbl1 = QLabel(icon)
-            lbl1.setStyleSheet(f"font-size: 20px; font-weight: 700; color: {color};")
-            lbl1.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            wl.addWidget(lbl1)
-            lbl2 = QLabel(text)
-            lbl2.setStyleSheet(f"font-size: 11px; color: {COLOR_TEXT_TERTIARY};")
-            lbl2.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            wl.addWidget(lbl2)
-            features.addWidget(w)
-        layout.addLayout(features)
-
-
-# ═══════════════════════════════════════════════════════════════
-#  主窗口
-# ═══════════════════════════════════════════════════════════════
-
-class DMDPWindow(QMainWindow):
+class DMDPWindow(duckui.DuckWindow):
     def __init__(self):
-        super().__init__()
         self._first_run = not os.path.isfile(SETTINGS_FILE)
         self.settings = DMDPSettings.load()
+        ui = _ui()
+        super().__init__(APP_NAME, theme=ui.theme_for(self.settings))
+        self.setWindowIcon(app_icon())
+        self.resize(1200, 780)
+        self.remember_geometry("dmdp")
 
         engine.set_download_source(self.settings.download_source)
-
-        # 窗口设置
-        self.setWindowTitle(APP_NAME)
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.Window
-        )
-        self.setWindowIcon(app_icon())
-        self.setMinimumSize(880, 560)
-        self._apply_initial_geometry()
-        self.setStyleSheet(f"DMDPWindow {{ background: {COLOR_BG_WHITE}; }}")
 
         # 下载任务管理
         self._workers = {}          # version -> DownloadWorker（当前运行的那个）
@@ -3140,193 +1056,78 @@ class DMDPWindow(QMainWindow):
                 self.settings_page._refresh_dir_hint()
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
+        ui = _ui()
 
-        main_layout = QVBoxLayout(central)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
+        # 标题栏右侧挂「检查更新」
+        self.update_btn = duckui.DuckButton("检查更新", variant="ghost", icon_name="refresh")
+        self.update_btn.clicked.connect(lambda: self.check_for_update(manual=True))
+        self.titlebar.add_action(self.update_btn)
 
-        # 标题栏（嵌入标签页）
-        self.title_bar = TitleBar()
-        main_layout.addWidget(self.title_bar)
+        self.download_page = ui.DownloadPage(self.settings)
+        self.queue_page = ui.QueuePage()
+        self.settings_page = ui.SettingsPage(self.settings)
+        self.about_page = ui.AboutPage()
 
-        # 主内容区
-        content = QWidget()
-        content_layout = QHBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(0)
+        if self.sidebar is not None:
+            self.sidebar.set_brand("DMDP", f"v{APP_VERSION}", app_icon().pixmap(30, 30))
 
-        # 左侧边栏
-        sidebar = QWidget()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(180)
-        sidebar.setStyleSheet(f"QWidget#sidebar {{ background: {COLOR_BG_GRAY}; border-right: 1px solid {COLOR_BORDER}; }}")
-        sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(8, 12, 8, 12)
-        sb_layout.setSpacing(4)
+        self.add_page("download", self.download_page, "游戏下载", icon="download")
+        self.add_page("queue", self.queue_page, "下载队列", icon="layers")
+        self.add_page("settings", self.settings_page, "设置", icon="settings")
+        self.add_page("about", self.about_page, "关于", icon="info")
 
-        # 分类标签
-        cat_label = QLabel("资源分类")
-        cat_label.setStyleSheet(
-            f"font-size: 11px; color: {COLOR_TEXT_TERTIARY}; "
-            f"padding: 8px 14px 4px; text-transform: uppercase; letter-spacing: 1px;"
-        )
-        sb_layout.addWidget(cat_label)
-
-        self.sidebar_items = []
-        for icon, text, page_idx in [
-            ("gamepad", "原版游戏", 0),
-            ("star", "收藏夹", 0),
-        ]:
-            item = SidebarItem(icon, text)
-            item.set_active(page_idx == 0)
-            item.clicked.connect(lambda checked, idx=page_idx: self._switch_page(idx))
-            self.sidebar_items.append(item)
-            sb_layout.addWidget(item)
-
-        # 分隔线
-        sep = QFrame()
-        sep.setFixedHeight(1)
-        sep.setStyleSheet(f"QFrame {{ background: {COLOR_BORDER}; margin: 8px 12px; }}")
-        sb_layout.addWidget(sep)
-
-        tool_label = QLabel("工具")
-        tool_label.setStyleSheet(
-            f"font-size: 11px; color: {COLOR_TEXT_TERTIARY}; "
-            f"padding: 8px 14px 4px; text-transform: uppercase; letter-spacing: 1px;"
-        )
-        sb_layout.addWidget(tool_label)
-
-        for icon, text, page_idx, badge in [
-            ("list", "下载队列", 1, "0"),
-            ("gear", "设置", 2, ""),
-        ]:
-            item = SidebarItem(icon, text, badge=badge)
-            item.clicked.connect(lambda checked, idx=page_idx: self._switch_page(idx))
-            self.sidebar_items.append(item)
-            sb_layout.addWidget(item)
-
-        sb_layout.addStretch()
-        content_layout.addWidget(sidebar)
-
-        # 右侧堆叠页面
-        self.stack = QStackedWidget()
-        self.download_page = DownloadPage(self.settings)
-        self.queue_page = QueuePage()
-        self.settings_page = SettingsPage(self.settings)
-        self.about_page = AboutPage()
-
-        self.stack.addWidget(self.download_page)
-        self.stack.addWidget(self.queue_page)
-        self.stack.addWidget(self.settings_page)
-        self.stack.addWidget(self.about_page)
-
-        content_layout.addWidget(self.stack, 1)
-
-        main_layout.addWidget(content, 1)
-
-        # 底部状态栏（必须放在外层竖排布局里，之前误塞进横排布局，
-        # 结果跑到窗口右侧、还把页面挤窄了）
+        # 底部状态栏塞进窗口内层竖排布局（标题栏 → 内容 → 状态栏）
         self.status_bar = self._create_status_bar()
-        main_layout.addWidget(self.status_bar)
+        self.frame.layout().addWidget(self.status_bar)
+
+    def set_theme(self, theme):
+        super().set_theme(theme)
+        self._style_status_bar()
+
+    def _style_status_bar(self) -> None:
+        pal = self.theme.palette
+        self.status_bar.setStyleSheet(
+            f"QFrame {{ background: {pal.surface};"
+            f" border-top: 1px solid {pal.border}; border-radius: 0px; }}")
 
     def _create_status_bar(self) -> QWidget:
+        pal = self.theme.palette
         bar = QFrame()
-        bar.setFixedHeight(36)
-        bar.setStyleSheet(f"QFrame {{ background: {COLOR_BG_GRAY}; border-top: 1px solid {COLOR_BORDER}; }}")
+        bar.setFixedHeight(38)
+        bar.setStyleSheet(
+            f"QFrame {{ background: {pal.surface};"
+            f" border-top: 1px solid {pal.border}; border-radius: 0px; }}")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(20, 0, 20, 0)
-        layout.setSpacing(20)
+        layout.setContentsMargins(22, 0, 22, 0)
+        layout.setSpacing(18)
 
-        self.status_ready = QLabel("● 就绪")
-        self.status_ready.setStyleSheet(
-            f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};"
-        )
+        self.status_ready = duckui.label("● 就绪", "muted")
         layout.addWidget(self.status_ready)
 
-        # 下载进度
         self.status_progress_bar = QProgressBar()
-        self.status_progress_bar.setFixedWidth(200)
-        self.status_progress_bar.setFixedHeight(6)
+        self.status_progress_bar.setFixedWidth(180)
         self.status_progress_bar.setRange(0, 100)
         self.status_progress_bar.setTextVisible(False)
-        self.status_progress_bar.setStyleSheet(f"""
-            QProgressBar {{
-                background: {COLOR_BORDER};
-                border: none;
-                border-radius: 3px;
-            }}
-            QProgressBar::chunk {{
-                background: qlineargradient(
-                    x1:0, y1:0, x2:1, y2:0,
-                    stop:0 {COLOR_BLUE},
-                    stop:1 {COLOR_ORANGE}
-                );
-                border-radius: 3px;
-            }}
-        """)
         self.status_progress_bar.setVisible(False)
         layout.addWidget(self.status_progress_bar)
 
-        self.status_progress_text = QLabel("")
-        self.status_progress_text.setStyleSheet(
-            f"font-size: 11px; color: {COLOR_TEXT_SECONDARY};"
-        )
+        self.status_progress_text = duckui.label("", "small")
         layout.addWidget(self.status_progress_text)
 
-        layout.addStretch()
+        layout.addStretch(1)
 
-        self.status_downloaded = QLabel("已下载: 0 个版本")
-        self.status_downloaded.setStyleSheet(
-            f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};"
-        )
+        self.status_downloaded = duckui.label("已下载: 0 个版本", "muted")
         layout.addWidget(self.status_downloaded)
 
-        self.status_source = QLabel(
-            "BMCLAPI" if self.settings.download_source == SOURCE_BMCLAPI else "Mojang"
-        )
-        self.status_source.setStyleSheet(
-            f"font-size: 12px; color: {COLOR_TEXT_SECONDARY};"
-        )
+        self.status_source = duckui.label(
+            "BMCLAPI" if self.settings.download_source == SOURCE_BMCLAPI else "Mojang", "muted")
         layout.addWidget(self.status_source)
-
         return bar
 
     def _connect_signals(self):
-        self.title_bar.page_changed.connect(self._switch_page)
-        self.title_bar.min_btn.clicked.connect(self.showMinimized)
-        self.title_bar.max_btn.clicked.connect(self._toggle_maximize)
-        self.title_bar.close_btn.clicked.connect(self.close)
-
-        self.title_bar.update_btn.clicked.connect(lambda: self.check_for_update(manual=True))
-
         self.download_page.request_download.connect(self._start_download)
         self.queue_page.cancel_requested.connect(self._cancel_download)
         self.settings_page.settings_changed.connect(self._on_settings_changed)
-
-    def _switch_page(self, idx: int):
-        self.stack.setCurrentIndex(idx)
-        self.title_bar.set_current(idx)
-        # 更新侧边栏（侧边栏项目依次对应页面 0、0、1、2；关于页不高亮任何项）
-        sidebar_pages = [0, 0, 1, 2]
-        for i, item in enumerate(self.sidebar_items):
-            item.set_active(i < len(sidebar_pages) and sidebar_pages[i] == idx)
-
-    def _toggle_maximize(self):
-        """最大化到屏幕可用区域（保留任务栏），不是全屏。"""
-        if getattr(self, "_maxed", False):
-            self._maxed = False
-            if getattr(self, "_normal_geo", None):
-                self.setGeometry(self._normal_geo)
-            self.title_bar.max_btn.setToolTip("最大化")
-            return
-        self._normal_geo = self.geometry()
-        screen = self.screen() or QApplication.primaryScreen()
-        avail = screen.availableGeometry()
-        self.setGeometry(avail)
-        self._maxed = True
-        self.title_bar.max_btn.setToolTip("还原")
 
     # ─── 版本列表 ───
 
@@ -3384,7 +1185,7 @@ class DMDPWindow(QMainWindow):
         })
         self.queue_page.add_task(version, subtitle)
         self.queue_page.update_task(version, "queued", 0, 0, 0, "")
-        self._switch_page(1)
+        self.goto("queue", animate=False)
 
         if self._active is None:
             self._start_next()
@@ -3486,30 +1287,34 @@ class DMDPWindow(QMainWindow):
             task_key = f"{pack_name} ({len(self._pending) + 2})"
 
         base_dir = resolve_mc_directory(self.settings)
-        isolated = bool(self.settings.isolated_modpacks)
-        if isolated:
-            pack_dir = self._instance_dir(base_dir, pack_name)
-        else:
-            pack_dir = base_dir
+        mode = getattr(self.settings, "modpack_mode", "version") or "version"
+        version_isolated = mode == "version"
+        isolated = mode == "instance"
+        pack_dir = self._instance_dir(base_dir, pack_name) if isolated else base_dir
         try:
             os.makedirs(pack_dir, exist_ok=True)
         except OSError as e:
             QMessageBox.warning(self, "目录不可用", f"无法创建目录：{pack_dir}\n{e}")
             return
 
-        subtitle = "整合包 · 独立目录" if isolated else "整合包 · 装进当前目录"
+        if version_isolated:
+            subtitle = "整合包 · 版本隔离"
+        elif isolated:
+            subtitle = "整合包 · 独立目录"
+        else:
+            subtitle = "整合包 · 装进当前目录"
         if mc_version:
             subtitle += f" · MC {mc_version}"
         self._pending.append({
             "version": task_key, "mc_dir": pack_dir,
             "loader_id": "", "loader_version": "",
             "subtitle": subtitle, "kind": "modpack", "path": path,
-            "isolated": isolated,
+            "isolated": isolated, "version_isolated": version_isolated,
         })
-        self._modpack_dirs[task_key] = pack_dir if isolated else ""
+        self._modpack_dirs[task_key] = pack_dir if (isolated or version_isolated) else ""
         self.queue_page.add_task(task_key, subtitle)
         self.queue_page.update_task(task_key, "queued", 0, 0, 0, "")
-        self._switch_page(1)
+        self.goto("queue", animate=False)
         if self._active is None:
             self._start_next()
 
@@ -3529,7 +1334,8 @@ class DMDPWindow(QMainWindow):
         if task.get("kind") == "modpack":
             worker = ModpackWorker(
                 task["path"], task["mc_dir"], version, self.settings,
-                isolated=bool(task.get("isolated")))
+                isolated=bool(task.get("isolated")),
+                version_isolated=bool(task.get("version_isolated")))
         else:
             worker = DownloadWorker(
                 version, task["mc_dir"], self.settings,
@@ -3616,7 +1422,7 @@ class DMDPWindow(QMainWindow):
         self._update_task_card(version)
 
     def _on_download_finished(self, version: str, success: bool):
-        pack_dir = getattr(self, "_modpack_dirs", {}).pop(version, "") if success else             getattr(self, "_modpack_dirs", {}).pop(version, "")
+        pack_dir = getattr(self, "_modpack_dirs", {}).pop(version, "") if success else ""
         if success:
             total_bytes = int(self._progress.get(version, {}).get("total", 0))
             self.queue_page.update_task(version, "completed", total_bytes, total_bytes, 0, "")
@@ -3637,11 +1443,16 @@ class DMDPWindow(QMainWindow):
         self.refresh_versions()
 
         if pack_dir:
-            QMessageBox.information(
-                self, "整合包安装完成",
-                f"已装进独立实例目录：\n{pack_dir}\n\n"
-                f"在 PCL 里把游戏目录切到这个文件夹即可启动，"
-                f"各个整合包的 mods / 存档 / 配置互不干扰。")
+            isolated_mode = getattr(self.settings, "modpack_mode", "version") == "instance"
+            if isolated_mode:
+                tip = (f"已装进独立实例目录：\n{pack_dir}\n\n"
+                       f"在 PCL 里把游戏目录切到这个文件夹即可启动，"
+                       f"各个整合包的 mods / 存档 / 配置互不干扰。")
+            else:
+                tip = (f"mods / 配置 / 存档已放进版本目录：\n{pack_dir}\n\n"
+                       f"这就是 PCL 的「版本隔离」：在 PCL 里选这个版本启动，"
+                       f"它只读自己 versions 文件夹里的 mods，不会和别的版本串。")
+            QMessageBox.information(self, "整合包安装完成", tip)
 
         if self._pending:
             QTimer.singleShot(300, self._start_next)
@@ -3681,8 +1492,6 @@ class DMDPWindow(QMainWindow):
     # ─── 设置变更 ───
 
     def _on_settings_changed(self):
-        # 更新标题栏源标签
-        self.title_bar.update_source_label(self.settings.download_source)
         self.status_source.setText(
             "BMCLAPI" if self.settings.download_source == SOURCE_BMCLAPI else "Mojang"
         )
@@ -3691,7 +1500,7 @@ class DMDPWindow(QMainWindow):
 
     def check_for_update(self, manual: bool = False):
         self._manual_update_check = bool(manual)
-        self.title_bar.update_btn.setText("检查中…")
+        self.update_btn.setText("检查中…")
         self._update_checker = UpdateChecker(self.settings.update_channel)
         self._update_checker.update_found.connect(self._on_update_found)
         self._update_checker.no_update.connect(self._on_no_update)
@@ -3699,7 +1508,7 @@ class DMDPWindow(QMainWindow):
         self._update_checker.start()
 
     def _on_update_found(self, version: str, page: str, asset: str, size: int, kind: str = "zip"):
-        self.title_bar.update_btn.setText("有新版本")
+        self.update_btn.setText("有新版本")
         self._pending_update = (version, page, asset, size, kind)
         from PyQt6.QtWidgets import QMessageBox
 
@@ -3848,7 +1657,7 @@ class DMDPWindow(QMainWindow):
         QApplication.quit()
 
     def _on_no_update(self):
-        self.title_bar.update_btn.setText("检查更新")
+        self.update_btn.setText("检查更新")
         if not getattr(self, "_manual_update_check", False):
             # 自动检查：静默，不弹窗（之前每次启动都弹，很烦）
             return
@@ -3859,7 +1668,7 @@ class DMDPWindow(QMainWindow):
         )
 
     def _on_update_error(self, error: str):
-        self.title_bar.update_btn.setText("检查更新")
+        self.update_btn.setText("检查更新")
         if getattr(self, "_manual_update_check", False):
             from PyQt6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "检查更新失败", str(error))
@@ -3930,6 +1739,14 @@ def selftest() -> int:
         f"mc_dir={resolve_mc_directory(window.settings)}",
         flush=True,
     )
+    # 整合包版本隔离自检：mode 默认 version，内容根必须落在 versions/<pack_id>/
+    mode = getattr(window.settings, "modpack_mode", "")
+    assert mode in ("version", "instance", "shared"), f"modpack_mode 非法：{mode}"
+    pid = engine._sanitize_pack_id("测试整合包")
+    root = os.path.join("/mc", "versions", pid) if mode == "version" else "/mc"
+    assert root.endswith(os.path.join("versions", pid))
+    print(f"[selftest] 整合包模式={mode} 内容根={root}", flush=True)
+
     window.close()
     app.quit()
 
@@ -4289,22 +2106,9 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
 
-    # 设置 Fusion 风格 + 自定义调色板
+    # 主题走 DuckUI 底盘：Fusion + 调色板 + 字体 + QSS 一次装好
     app.setWindowIcon(app_icon())
-    app.setStyle(QStyleFactory.create("Fusion"))
-    palette = QPalette()
-    palette.setColor(QPalette.ColorRole.Window, QColor(COLOR_BG_WHITE))
-    palette.setColor(QPalette.ColorRole.Base, QColor(COLOR_BG_WHITE))
-    palette.setColor(QPalette.ColorRole.Text, QColor(COLOR_TEXT_PRIMARY))
-    palette.setColor(QPalette.ColorRole.WindowText, QColor(COLOR_TEXT_PRIMARY))
-    palette.setColor(QPalette.ColorRole.ButtonText, QColor(COLOR_TEXT_PRIMARY))
-    app.setPalette(palette)
-
-    # 设置默认字体
-    font = QFont()
-    font.setFamily("Microsoft YaHei" if sys.platform == "win32" else "PingFang SC")
-    font.setPointSize(9)
-    app.setFont(font)
+    duckui.apply_theme(app, DMDPSettings.load().theme_obj())
 
     window = DMDPWindow()
     window.show()

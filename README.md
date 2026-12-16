@@ -288,3 +288,9 @@ Free code signing on Windows provided by [SignPath.io](https://signpath.io/), ce
 
 - Committers and reviewers: [@AoLanXiang](https://github.com/AoLanXiang)
 - Approvers: [@AoLanXiang](https://github.com/AoLanXiang)
+
+
+## 界面
+
+界面基于作者自用的 PyQt6 底盘 DuckUI（源码在 `vendor/duckui/`，随 `app/` 一起打包，不单独交付）：
+无边框圆角窗口、侧栏导航、卡片式页面，设置页可切暗色 / 亮色 / 午夜三套主题。

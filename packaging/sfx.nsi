@@ -1,6 +1,7 @@
 Unicode true
-!define VERSION "1.2.3"
+!define VERSION "1.3.1"
 Name "DMDP ${VERSION}"
+Icon "app.ico"
 OutFile "DMDP.exe.new"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
