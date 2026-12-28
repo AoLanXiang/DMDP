@@ -795,16 +795,14 @@ class UpdateChecker(QThread):
 
     # 仓库路径：AoLanXiang/DMDP（Gitee 已停更，不再是更新源）
     REPO = os.environ.get("DMDP_REPO", "AoLanXiang/DMDP")
-    # UnionX 镜像索引：GitHub 连不上时的备用更新源
-    MIRROR_INDEX = os.environ.get(
-        "DMDP_MIRROR_INDEX",
-        "https://raw.githubusercontent.com/AoLanXiang/UnionX-Mirror/main/index.json",
+    # UnionX 镜像：清单与文件都走 Cloudflare 边缘，国内比直连 GitHub 快
+    MIRROR_SLUG = os.environ.get("DMDP_MIRROR_SLUG", "DMDP")
+    MIRROR_HOSTS = (
+        os.environ.get("DMDP_MIRROR_HOST", "https://unionx.us.ci"),
+        "https://unionx.pages.dev",
     )
-    # 先查 GitHub，失败再退回 UnionX 镜像
-    SOURCES = (
-        ("GitHub", "https://api.github.com/repos/{repo}/releases/latest", 8),
-        ("UnionX", MIRROR_INDEX, 8),
-    )
+    # 主用镜像，兜底 GitHub API
+    GH_API = "https://api.github.com/repos/{repo}/releases/latest"
 
 
     def __init__(self, channel: str = "stable", parent=None):
@@ -812,67 +810,99 @@ class UpdateChecker(QThread):
         self.channel = channel
 
     def fetch_release(self):
-        """按 GitHub → UnionX 镜像顺序取最新版本；返回 (tag, url, 附件) 或抛最后一次异常"""
+        """先问 UnionX 镜像（走 Cloudflare 边缘），不行再问 GitHub API。
+
+        返回 (tag, 页面地址, (下载地址, 字节数, 类型))；下载地址可能是若干条用 "|"
+        连起来的候选，按顺序试，第一个通了就用。
+        """
         import requests
+        from urllib.parse import quote
         last_err = None
-        for name, url_tpl, timeout in self.SOURCES:
+
+        for host in self.MIRROR_HOSTS:
             try:
-                url = url_tpl.format(repo=self.REPO)
-                r = requests.get(url, timeout=timeout, headers={"User-Agent": USER_AGENT})
+                r = requests.get(f"{host}/api/mirror/list", timeout=6,
+                                 headers={"User-Agent": USER_AGENT})
                 if r.status_code != 200:
-                    last_err = RuntimeError(f"{name} 返回 HTTP {r.status_code}")
+                    last_err = RuntimeError(f"{host} 镜像清单 HTTP {r.status_code}")
                     continue
-                data = r.json()
-                if name == "UnionX":        # 镜像索引里取 DMDP 条目
-                    m = next((x for x in (data.get("mirrors") or [])
-                              if str(x.get("slug") or "").upper() == "DMDP"), None)
-                    if not m:
-                        last_err = RuntimeError("UnionX 镜像里没有 DMDP 条目")
-                        continue
-                    files = [{"name": f.get("name") or "", "browser_download_url": f.get("url") or "",
-                              "size": int(f.get("size") or 0)} for f in (m.get("files") or [])]
-                    return ("v" + str(m.get("version") or "").lstrip("v"),
-                            "https://github.com/AoLanXiang/UnionX-Mirror/releases",
-                            self.find_update_asset(files))
-                tag = str(data.get("tag_name") or data.get("tag") or "")
-                link = data.get("html_url") or data.get("url") or ""
-                if not tag:
-                    last_err = RuntimeError(f"{name} 没有 tag_name")
+                mirrors = r.json().get("mirrors") or []
+                m = next((x for x in mirrors
+                          if str(x.get("slug") or "").upper() == self.MIRROR_SLUG.upper()),
+                         None)
+                if not m:
+                    last_err = RuntimeError(f"{host} 镜像里没有 {self.MIRROR_SLUG} 条目")
                     continue
-                return tag, link, self.find_update_asset(data.get("assets") or [])
+                ver = self.normalize_version(str(m.get("version") or ""))
+                files = [f for f in (m.get("files") or []) if isinstance(f, dict)]
+                name, _url, size, kind = self.pick_update_entry(files, url_keys=("url",))
+                page = f"{host}/apps/mirror/"
+                if not name:
+                    return "v" + ver, page, ("", 0, "")
+                # 优先走边缘转发；两个域名都试；最后才是 GitHub 直链
+                cand = [f"{h}/dl/{self.MIRROR_SLUG}/{quote(name, safe='')}"
+                        for h in self.MIRROR_HOSTS]
+                for f in files:
+                    if str(f.get("name") or "") == name and f.get("url"):
+                        cand.append(str(f["url"]))
+                return "v" + ver, page, ("|".join(dict.fromkeys(cand)), size, kind)
             except Exception as e:
-                last_err = RuntimeError(f"{name}: {e}")
+                last_err = RuntimeError(f"{host}：{e}")
                 continue
-        raise last_err or RuntimeError("所有更新源都不可用")
+
+        try:
+            r = requests.get(self.GH_API.format(repo=self.REPO), timeout=8,
+                             headers={"User-Agent": USER_AGENT})
+            if r.status_code != 200:
+                raise RuntimeError(f"GitHub 返回 HTTP {r.status_code}")
+            data = r.json()
+            tag = str(data.get("tag_name") or "")
+            if not tag:
+                raise RuntimeError("GitHub 没有 tag_name")
+            link = data.get("html_url") or f"https://github.com/{self.REPO}/releases"
+            return tag, link, self.find_update_asset(data.get("assets") or [])
+        except Exception as e:
+            raise last_err or RuntimeError(f"GitHub：{e}")
 
     @staticmethod
-    def find_update_asset(assets):
-        """从 release 附件里挑更新包。
+    def pick_update_entry(items, url_keys=("browser_download_url", "download_url", "url")):
+        """从附件 / 镜像文件里挑更新包，返回 (文件名, 直链, 字节数, 类型)。
 
-        优先级：DMDP.exe（单文件版，发布的主推附件）> 绿色包 zip > 其它 zip / exe。
+        优先级：DMDP.exe（单文件版，主推附件）> 绿色包 zip > 其它 zip / exe。
         单文件版更新时替换外层 DMDP.exe，靠 VERSION 标记触发自解压壳重新解压，
         依赖也一起换新；zip 作为备用通道，能直接覆盖 runtime/app。
-        返回 (直链, 字节数, 类型)，挑不到返回 ("", 0, "")。
+        挑不到返回 ("", "", 0, "")。
         """
         best = None
-        for a in assets:
-            name = str(a.get("name") or "").lower()
-            url = a.get("browser_download_url") or a.get("download_url") or ""
+        for a in items:
+            name = str(a.get("name") or "")
+            low = name.lower()
+            url = ""
+            for k in url_keys:
+                url = str(a.get(k) or "")
+                if url:
+                    break
             if not url:
                 continue
-            if name == "dmdp.exe":
+            if low == "dmdp.exe":
                 kind, score = "exe", 0
-            elif name.endswith(".zip"):
-                kind, score = "zip", (1 if "portable" in name else 2)
-            elif name.endswith(".exe"):
+            elif low.endswith(".zip"):
+                kind, score = "zip", (1 if "portable" in low else 2)
+            elif low.endswith(".exe"):
                 kind, score = "exe", 3
             else:
                 continue
             if best is None or score < best[0]:
-                best = (score, url, int(a.get("size") or 0), kind)
+                best = (score, name, url, int(a.get("size") or 0), kind)
         if best:
-            return best[1], best[2], best[3]
-        return "", 0, ""
+            return best[1], best[2], best[3], best[4]
+        return "", "", 0, ""
+
+    @staticmethod
+    def find_update_asset(assets):
+        """兼容旧调用：返回 (直链, 字节数, 类型)"""
+        _, url, size, kind = UpdateChecker.pick_update_entry(assets)
+        return url, size, kind
 
     def run(self):
         if not self.REPO:
@@ -956,19 +986,34 @@ class UpdateDownloader(QThread):
                 target_dir, "update.zip" if self.kind == "zip" else "DMDP-new.exe")
             got = 0
             total = self.size
-            with requests.get(self.url, stream=True, timeout=(15, 120),
-                              headers={"User-Agent": USER_AGENT}) as r:
-                if r.status_code != 200:
-                    self.failed.emit(f"下载失败：HTTP {r.status_code}")
-                    return
-                total = int(r.headers.get("Content-Length") or 0) or self.size
-                with open(tmp, "wb") as f:
-                    for chunk in r.iter_content(256 * 1024):
-                        if not chunk:
+            # 下载地址可能是多条候选（UnionX 边缘 → 备用域名 → GitHub 直链），逐个试
+            cands = [u for u in (self.url or "").split("|") if u.strip()] or [self.url]
+            last_err = ""
+            for cand in cands:
+                got = 0
+                try:
+                    with requests.get(cand, stream=True, timeout=(15, 120),
+                                      headers={"User-Agent": USER_AGENT}) as r:
+                        if r.status_code not in (200, 206):
+                            last_err = f"HTTP {r.status_code}"
                             continue
-                        f.write(chunk)
-                        got += len(chunk)
-                        self.progress.emit(got, total)
+                        total = int(r.headers.get("Content-Length") or 0) or self.size
+                        with open(tmp, "wb") as f:
+                            for chunk in r.iter_content(256 * 1024):
+                                if not chunk:
+                                    continue
+                                f.write(chunk)
+                                got += len(chunk)
+                                self.progress.emit(got, total)
+                except Exception as e:
+                    last_err = str(e)
+                    continue
+                if not total or got == total:
+                    break
+                last_err = f"下载不完整：{got}/{total} 字节"
+            else:
+                self.failed.emit(f"下载失败：{last_err or '所有下载源都不可用'}")
+                return
             if total and got != total:
                 self.failed.emit(f"下载不完整：{got}/{total} 字节")
                 return
