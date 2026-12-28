@@ -1,6 +1,6 @@
 Unicode true
 !include "MUI2.nsh"
-!define VERSION "1.3.2"
+!define VERSION "1.3.3"
 Name "DMDP ${VERSION}"
 Icon "app.ico"
 !define MUI_ICON "app.ico"
