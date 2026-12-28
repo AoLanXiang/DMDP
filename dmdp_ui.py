@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractSpinBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QVBoxLayout, QWidget,
 )
 
 import duckui
@@ -511,7 +513,9 @@ class TaskCard(DuckCard):
         self.cancel_btn.setMinimumHeight(26)
         self.add_header_widget(self.cancel_btn)
 
-    def update_state(self, status: str, progress: int, total: int, speed: float, message: str = ""):
+    def update_state(self, status: str, progress: int, total: int, speed: float,
+                     message: str = "", phase: str = "",
+                     files_done: int | None = None, files_total: int | None = None):
         self.status = status
         pct = int(progress * 100 / total) if total else 0
         self.bar.setValue(max(0, min(1000, int(pct * 10))))
@@ -526,8 +530,11 @@ class TaskCard(DuckCard):
         }.get(status, ("muted", status))
         self.badge.set_kind(kind)
         self.badge.set_text(text)
-        if message:
-            self.stage_lbl.setText(message)
+        text = phase or message
+        if files_total:
+            text = f"{text}  {files_done or 0}/{files_total}" if text else f"{files_done or 0}/{files_total}"
+        if text:
+            self.stage_lbl.setText(text)
         self.cancel_btn.setVisible(status in ("queued", "downloading"))
 
 
@@ -579,11 +586,13 @@ class QueuePage(DuckPage):
         self.refresh_overall()
 
     def update_task(self, version: str, status: str, progress: int, total: int,
-                    speed: float = 0.0, message: str = ""):
+                    speed: float = 0.0, message: str = "", phase: str = "",
+                    files_done: int | None = None, files_total: int | None = None):
         card = self._cards.get(version)
         if card is None:
             return
-        card.update_state(status, progress, total, speed, message)
+        card.update_state(status, progress, total, speed, message, phase,
+                          files_done, files_total)
         self.refresh_overall()
 
     def update_stage(self, version: str, name: str, done: int, total: int):
@@ -920,3 +929,141 @@ class AboutPage(DuckPage):
         lay.addStretch(1)
         c.add(row)
         self.body.addWidget(c)
+
+
+# ───────────────────────────────────────────────────────────── 报错兜底
+class ErrorDialog(QWidget):
+    """未捕获异常兜底：仿 PCL2 的红色报错窗，带「复制」「上报」「重启」「关闭」。"""
+
+    def __init__(self, summary: str, detail: str, parent=None):
+        super().__init__(parent, Qt.WindowType.Dialog)
+        t = current_theme()
+        p = t.palette
+        self.setWindowTitle("DMDP 出错了")
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setMinimumSize(760, 460)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 红色标题条（PCL2 高危配色）
+        head = QFrame()
+        head.setFixedHeight(52)
+        head.setStyleSheet(f"background:{p.danger}; border-top-left-radius:{t.radius}px;"
+                           f" border-top-right-radius:{t.radius}px;")
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(18, 0, 10, 0)
+        hl.setSpacing(10)
+        title = QLabel("出错了")
+        title.setStyleSheet("color:#FFFFFF; font-size:16px; font-weight:700;")
+        hl.addWidget(title)
+        hl.addStretch(1)
+        close = QPushButton("✕")
+        close.setFixedSize(30, 30)
+        close.setCursor(Qt.CursorShape.PointingHandCursor)
+        close.setStyleSheet("QPushButton{background:transparent;border:none;color:#FFF;"
+                            "font-size:14px;padding:0;}"
+                            "QPushButton:hover{background:rgba(0,0,0,0.22);border-radius:6px;}")
+        close.clicked.connect(self.close)
+        hl.addWidget(close)
+        root.addWidget(head)
+
+        body = QVBoxLayout()
+        body.setContentsMargins(20, 16, 20, 16)
+        body.setSpacing(10)
+        body.addWidget(label(summary, "h2", wrap=True))
+        body.addWidget(_muted("复制下面的详细信息发到 issue，一般能直接定位问题。"
+                              "如果不影响使用，也可以先关掉继续玩。"))
+
+        self.detail = QPlainTextEdit(detail)
+        self.detail.setReadOnly(True)
+        self.detail.setStyleSheet(
+            f"QPlainTextEdit{{background:{p.surface_alt}; border:1px solid {p.border};"
+            f" border-radius:{t.radius_sm}px; padding:8px; font-family:Consolas,monospace;"
+            f" font-size:12px; color:{p.text_muted};}}")
+        body.addWidget(self.detail, 1)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        copy_btn = DuckButton("复制详细信息", variant="primary", icon_name="check")
+        copy_btn.clicked.connect(self._copy)
+        self._copy_btn = copy_btn
+        report_btn = DuckButton("上报问题", variant="ghost")
+        report_btn.clicked.connect(self._report)
+        restart_btn = DuckButton("重启 DMDP", variant="ghost", icon_name="refresh")
+        restart_btn.clicked.connect(self._restart)
+        close_btn = DuckButton("关闭", variant="ghost")
+        close_btn.clicked.connect(self.close)
+        for b in (copy_btn, report_btn, restart_btn, close_btn):
+            row.addWidget(b)
+        row.addStretch(1)
+        body.addLayout(row)
+        root.addLayout(body, 1)
+
+        self.setStyleSheet(f"ErrorDialog{{background:{p.bg}; border:1px solid {p.border};"
+                           f" border-radius:{t.radius}px;}}")
+        self._detail_text = detail
+
+    def _copy(self):
+        from PyQt6.QtWidgets import QApplication
+        QApplication.clipboard().setText(self._detail_text)
+        self._copy_btn.setText("已复制")
+
+    def _report(self):
+        import webbrowser
+        from PyQt6.QtWidgets import QApplication
+        QApplication.clipboard().setText(self._detail_text)
+        self._copy_btn.setText("已复制")
+        webbrowser.open("https://gitee.com/AoLanXiang/DMDP/issues/new")
+
+    def _restart(self):
+        import subprocess
+        import sys
+        try:
+            subprocess.Popen([sys.executable] + ([] if getattr(sys, "frozen", False) else sys.argv))
+        except Exception:
+            pass
+        from PyQt6.QtWidgets import QApplication
+        QApplication.quit()
+
+
+_SHOWING = {"on": False}
+
+
+def show_error_dialog(exc_text: str, summary: str = "") -> None:
+    """弹兜底窗；同一个错误不叠加，offscr/无 GUI 时只打印。"""
+    print(exc_text, file=sys.stderr)
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance()
+    if app is None or _SHOWING["on"]:
+        return
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    _SHOWING["on"] = True
+    try:
+        dlg = ErrorDialog(summary or "DMDP 遇到未处理的异常", exc_text)
+        dlg.show()
+    except Exception:
+        pass
+    finally:
+        _SHOWING["on"] = False
+
+
+def install_error_handlers(app) -> None:
+    """接管 sys.excepthook / threading / Qt 事件循环里的异常。"""
+    import threading
+    import traceback
+
+    def _hook(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        show_error_dialog(f"版本 {core.APP_VERSION}\n\n{text}", f"{exc_type.__name__}: {exc}")
+
+    sys.excepthook = _hook
+
+    def _thread_hook(args):
+        text = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        show_error_dialog(f"[线程 {args.thread.name if args.thread else '-'}]\n\n{text}",
+                          f"{args.exc_type.__name__}: {args.exc_value}")
+
+    threading.excepthook = _thread_hook

@@ -2102,7 +2102,20 @@ def main():
             print(f"{d}\t{pcl_exe_in_dir(d)}")
         sys.exit(0 if dirs else 2)
 
-    app = QApplication(sys.argv)
+    # 用带兜底的 QApplication：槽函数里抛的异常也会被接住、弹窗而不是静默崩
+    class _GuardedApp(QApplication):
+        def notify(self, receiver, event):
+            try:
+                return super().notify(receiver, event)
+            except Exception:
+                import traceback
+                _ui().show_error_dialog(
+                    f"版本 {APP_VERSION}\n\n" + traceback.format_exc(),
+                    "界面线程里有个没处理的异常")
+                return False
+
+    app = _GuardedApp(sys.argv)
+    _ui().install_error_handlers(app)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
 
