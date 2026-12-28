@@ -1015,7 +1015,7 @@ class ErrorDialog(QWidget):
         from PyQt6.QtWidgets import QApplication
         QApplication.clipboard().setText(self._detail_text)
         self._copy_btn.setText("已复制")
-        webbrowser.open("https://gitee.com/AoLanXiang/DMDP/issues/new")
+        webbrowser.open("https://github.com/AoLanXiang/DMDP/issues/new")
 
     def _restart(self):
         import subprocess

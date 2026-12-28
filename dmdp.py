@@ -793,12 +793,17 @@ class UpdateChecker(QThread):
     no_update = pyqtSignal()
     error_occurred = pyqtSignal(str)
 
-    # 仓库路径（GitHub 与 Gitee 同名）：AoLanXiang/DMDP
+    # 仓库路径：AoLanXiang/DMDP（Gitee 已停更，不再是更新源）
     REPO = os.environ.get("DMDP_REPO", "AoLanXiang/DMDP")
-    # 先查 Gitee（国内快、不限流），失败再退回 GitHub
+    # UnionX 镜像索引：GitHub 连不上时的备用更新源
+    MIRROR_INDEX = os.environ.get(
+        "DMDP_MIRROR_INDEX",
+        "https://raw.githubusercontent.com/AoLanXiang/UnionX-Mirror/main/index.json",
+    )
+    # 先查 GitHub，失败再退回 UnionX 镜像
     SOURCES = (
-        ("Gitee", "https://gitee.com/api/v5/repos/{repo}/releases/latest", 6),
         ("GitHub", "https://api.github.com/repos/{repo}/releases/latest", 8),
+        ("UnionX", MIRROR_INDEX, 8),
     )
 
 
@@ -807,7 +812,7 @@ class UpdateChecker(QThread):
         self.channel = channel
 
     def fetch_release(self):
-        """按 GitHub → Gitee 顺序取最新 release；返回 (tag, url, 来源) 或抛最后一次异常"""
+        """按 GitHub → UnionX 镜像顺序取最新版本；返回 (tag, url, 附件) 或抛最后一次异常"""
         import requests
         last_err = None
         for name, url_tpl, timeout in self.SOURCES:
@@ -818,10 +823,19 @@ class UpdateChecker(QThread):
                     last_err = RuntimeError(f"{name} 返回 HTTP {r.status_code}")
                     continue
                 data = r.json()
+                if name == "UnionX":        # 镜像索引里取 DMDP 条目
+                    m = next((x for x in (data.get("mirrors") or [])
+                              if str(x.get("slug") or "").upper() == "DMDP"), None)
+                    if not m:
+                        last_err = RuntimeError("UnionX 镜像里没有 DMDP 条目")
+                        continue
+                    files = [{"name": f.get("name") or "", "browser_download_url": f.get("url") or "",
+                              "size": int(f.get("size") or 0)} for f in (m.get("files") or [])]
+                    return ("v" + str(m.get("version") or "").lstrip("v"),
+                            "https://github.com/AoLanXiang/UnionX-Mirror/releases",
+                            self.find_update_asset(files))
                 tag = str(data.get("tag_name") or data.get("tag") or "")
                 link = data.get("html_url") or data.get("url") or ""
-                if "/api/v5/" in link:      # Gitee 返回的是接口地址，换成页面地址
-                    link = f"https://gitee.com/{self.REPO}/releases"
                 if not tag:
                     last_err = RuntimeError(f"{name} 没有 tag_name")
                     continue
@@ -1513,7 +1527,7 @@ class DMDPWindow(duckui.DuckWindow):
         from PyQt6.QtWidgets import QMessageBox
 
         if not page:
-            page = f"https://gitee.com/{UpdateChecker.REPO}/releases"
+            page = f"https://github.com/{UpdateChecker.REPO}/releases"
         box = QMessageBox(self)
         box.setWindowTitle("发现新版本")
         box.setIcon(QMessageBox.Icon.Information)

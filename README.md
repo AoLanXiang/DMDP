@@ -261,19 +261,19 @@ requirements.txt   运行依赖
 .github/workflows/build.yml   GitHub Actions 自动构建
 ```
 
-## 更新检查（Gitee 优先，GitHub 兜底）
+## 更新检查（GitHub 优先，UnionX 镜像兜底）
 
 查询顺序：
 
-1. `https://gitee.com/api/v5/repos/AoLanXiang/DMDP/releases/latest`（超时 6 秒）
-2. 拿不到（超时、限流、仓库没建）就退到 `https://api.github.com/repos/AoLanXiang/DMDP/releases/latest`（超时 8 秒）
+1. `https://api.github.com/repos/AoLanXiang/DMDP/releases/latest`（超时 8 秒）
+2. 拿不到（超时、限流、仓库没建）就退到 UnionX 镜像索引 `https://raw.githubusercontent.com/AoLanXiang/UnionX-Mirror/main/index.json`，取里面 `DMDP` 条目的版本与附件直链（超时 8 秒）
 
 仓库路径写在 `dmdp.py` 的 `UpdateChecker.REPO`，可用环境变量 `DMDP_REPO` 覆盖。
 两个源都不通时只报错误、不误报「已是最新」。
 
 tag 用 `v1.1.0` 没问题：代码会剥掉 `v`/`V`，也认 `release-1.1.0`，并区分 `1.1.0-beta.1` 与正式版。
 
-> Gitee 优先是 v1.2.1 起改的：国内实测 0.5 秒返回，GitHub 经常会卡满超时。
+> v1.2.1～1.3.2 曾是「Gitee 优先」，2026-12-28 起 Gitee 停更，改为 GitHub 优先 + UnionX 镜像兜底。
 
 ## 关于发版
 
